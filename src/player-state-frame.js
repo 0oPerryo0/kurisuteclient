@@ -154,7 +154,12 @@ function playerStateFrameScript(readerId, shareName = false, polling = false) {
       finally { reading--; if (reader) { readers.delete(reader); reader.cancel().catch(() => {}); } }
     };
     const fetch = typeof nativeFetch === 'function' ? function(...args) {
-      const candidate = polling ? prepareTemplate(args[0], args[1]) : null;
+      let candidate = null;
+      if (polling && active && preparing < 2) {
+        const input = args[0];
+        const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input?.url;
+        if (raw && raw.includes('/game')) candidate = prepareTemplate(input, args[1]);
+      }
       const promise = Reflect.apply(nativeFetch, this, args);
       if (active) promise.then(response => inspectFetch(response, candidate), () => {}).catch(() => {});
       return promise;

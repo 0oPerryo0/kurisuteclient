@@ -1,31 +1,31 @@
+try { require('node:module').enableCompileCache?.(); } catch {}
 const { app, BaseWindow, BrowserWindow, Menu, WebContentsView, dialog, session, webFrameMain, protocol, net, shell } = require('electron');
-const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
-const { fpsScript } = require('./fps-script');
 const { gameClockScript, isGameFrameUrl, SPEED_OPTIONS, selectSpeed } = require('./game-clock');
-const { gameOnlyScript } = require('./game-only-script');
-const { osapiLayoutScript } = require('./osapi-layout-script');
-const { isGameAsset, manifestAssets } = require('./game-asset-cache');
-const { createGameAssetCache } = require('./game-asset-session');
-const { PlayerStateMonitor } = require('./player-state-monitor');
-const { DiscordPresence, DISCORD_APPLICATION_ID } = require('./discord-presence');
 const { DEFAULT_WINDOW_TITLE, UPDATE_NOTICE, attachPlayerWindowTitle } = require('./player-window-title');
 const { isDmmGamePage, withRegionCookie, isDmmRegionCookie, syncRegionCookie, removeRegionCookie } = require('./region-cookie');
 const { LANGUAGES, ORIGINAL_LANGUAGE, PATCH_SCHEME, bundleKind, patchesBundle, siblingBundleUrl, patchUrl, originalUrl,
   patchSceneBundle, patchTableBundle, traditionalConverter, pickCoverage } = require('./game-language');
 const { OSS_HOST, R18_RESOURCES, MAX_MANIFEST, bundleSource, manifestBundles, BundleCatalog, versionUrl, manifestUrl } =
   require('./yoo-manifest');
-const { checkLatest, downloadAsset } = require('./update-check');
 
 // The game fetches the bundles a chosen language rewrites through this scheme; Japanese is never redirected.
 protocol.registerSchemesAsPrivileged([{ scheme: PATCH_SCHEME,
   privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true } }]);
 
-// Unity's WASM heap is most of the RAM and cannot be shrunk. These only remove
-// extra Chromium processes and unused features.
+// Unity's WASM heap is most of the RAM and cannot be shrunk. These remove
+// extra Chromium processes, back-forward page retention, and unused background services.
 app.commandLine.appendSwitch('renderer-process-limit', '2');
-app.commandLine.appendSwitch('disable-features', 'SpareRendererForSitePerProcess,IsolateOrigins,site-per-process');
+app.commandLine.appendSwitch('disable-features',
+  'SpareRendererForSitePerProcess,IsolateOrigins,site-per-process,BackForwardCache,MediaRouter,Translate,AutofillServerCommunication,OptimizationHints,OptimizationGuideModelDownloading,HardwareMediaKeyHandling');
+app.commandLine.appendSwitch('disable-background-networking');
+app.commandLine.appendSwitch('disable-component-update');
+app.commandLine.appendSwitch('disable-domain-reliability');
+app.commandLine.appendSwitch('disable-sync');
+app.commandLine.appendSwitch('no-default-browser-check');
+app.commandLine.appendSwitch('disable-speech-api');
+app.commandLine.appendSwitch('disable-print-preview');
 const HOME = 'https://games.dmm.co.jp/detail/charsapple_x_879635';
 const APP_ICON = path.join(__dirname, 'icon.ico');
 const GAME_WIDTH = 1136;
@@ -44,6 +44,7 @@ const defaults = {
 let settings;
 let window;
 let game;
+let gameSession;
 let status = 'Loading…';
 let ambientTimer;
 let ambientBusy = false;
@@ -63,6 +64,14 @@ const update = { checking: false, downloading: false, progress: 0, downloaded: n
 // Player data refreshes often; it triggers an update check at most this often.
 const PLAYER_UPDATE_CHECK_INTERVAL = 10 * 60 * 1000;
 let regionCookieTask = Promise.resolve();
+
+function getAssetCache() {
+  if (!assetCache && gameSession) {
+    const { createGameAssetCache } = require('./game-asset-session');
+    assetCache = createGameAssetCache(gameSession, path.join(app.getPath('userData'), 'game-assets'));
+  }
+  return assetCache;
+}
 
 function recordProcessExit(processType, details) {
   if (details.reason === 'clean-exit') return;
@@ -92,6 +101,7 @@ async function checkForUpdates(manual = false) {
   update.checking = true;
   update.checkedAt = Date.now();
   try {
+    const { checkLatest } = require('./update-check');
     update.release = await checkLatest(net.fetch, app.getVersion());
     showUpdateInTitle();
     update.message = update.release ? `Version ${update.release.version} is available` : `Up to date (${app.getVersion()})`;
@@ -114,6 +124,7 @@ async function downloadUpdate() {
   update.progress = 0;
   showUpdateInTitle();
   try {
+    const { downloadAsset } = require('./update-check');
     // A portable build runs from a temporary folder; save beside the exe the user started.
     const directory = process.env.PORTABLE_EXECUTABLE_DIR || app.getPath('downloads');
     let shown = -1;
@@ -193,7 +204,11 @@ function updatePresence() {
     if (previous) await previous.stop();
     playerTitle?.setPlayer(null);
     if ((!settings.discordPresence && !settings.playerWindowTitle) || !window || window.isDestroyed()) return;
-    if (settings.discordPresence) discordPresence = new DiscordPresence();
+    if (settings.discordPresence) {
+      const { DiscordPresence } = require('./discord-presence');
+      discordPresence = new DiscordPresence();
+    }
+    const { PlayerStateMonitor } = require('./player-state-monitor');
     const monitor = new PlayerStateMonitor(() => gameFrames(true), (player) => {
       if (playerStateMonitor !== monitor) return;
       playerTitle?.setPlayer(settings.playerWindowTitle ? player : null);
@@ -216,6 +231,7 @@ async function runCommand(command, value, menuEvent) {
     case 'mute': settings.mute = !settings.mute; game.webContents.setAudioMuted(settings.mute); break;
     case 'regionCookie': {
       settings.regionCookie = !settings.regionCookie;
+      syncRegionCookieInterceptor();
       const enabled = settings.regionCookie;
       await queueRegionCookieUpdate(() => enabled
         ? syncRegionCookie(game.webContents.session.cookies)
@@ -258,6 +274,7 @@ async function runCommand(command, value, menuEvent) {
       break;
     case 'discordPresence': {
       if (!settings.discordPresence) {
+        const { DISCORD_APPLICATION_ID } = require('./discord-presence');
         const { response } = await dialog.showMessageBox(window, {
           type: 'question', title: 'Discord Rich Presence (stable)', message: 'Share your in-game nickname, level and stamina with Discord?',
           detail: `Uses Discord desktop and Application ID ${DISCORD_APPLICATION_ID}. Enabling includes nickname sharing, one-minute player refresh and debounced gameplay-triggered updates. Only an observed empty InitGameDataCs request matched to player data is reused; login, purchase and battle requests are never replayed. Extra refreshes are spaced at least 15 seconds apart and respect server backoff. Repeating initialization has not been independently verified to be side-effect-free. Credentials and player values stay in memory, never in settings or diagnostic reports. Discord shows last-read stamina and its age. Navigation, confirmed logout or disabling clears the activity and stops refreshes. Reload after enabling to observe the initial player request.`,
@@ -281,6 +298,7 @@ async function runCommand(command, value, menuEvent) {
         if (response !== 1) break;
       }
       settings.gameLanguage = value;
+      syncLanguageInterceptor();
       status = `Game language: ${LANGUAGES[value].label}. Reloading…`;
       playerStateMonitor?.reset();
       game.webContents.reload();
@@ -301,6 +319,7 @@ async function runCommand(command, value, menuEvent) {
       break;
     }
     case 'discordPreview': {
+      const { DISCORD_APPLICATION_ID } = require('./discord-presence');
       const player = playerStateMonitor?.snapshot();
       await dialog.showMessageBox(window, {
         type: 'info', title: 'Discord presence status', message: discordPresence?.status || 'Disabled',
@@ -328,7 +347,7 @@ async function runCommand(command, value, menuEvent) {
       if (response !== 1) break;
       assetDownloadController?.abort();
       if (assetDownloadTask) await assetDownloadTask.catch(() => {});
-      await assetCache.clear();
+      await getAssetCache()?.clear();
       await clearPatchedBundles();
       await game.webContents.session.clearCache();
       status = 'Game cache cleared. Open pages may download resources again.';
@@ -442,6 +461,7 @@ function applySpeed() {
 }
 function applyFps() {
   if (!game || game.webContents.isDestroyed()) return;
+  const { fpsScript } = require('./fps-script');
   const script = fpsScript(settings.fps);
   const visit = (frame) => {
     if (!frame) return;
@@ -453,6 +473,7 @@ function applyFps() {
 }
 function applyFpsToFrame(frame) {
   if (!settings.fps || !isGameFrameUrl(frame?.url)) return;
+  const { fpsScript } = require('./fps-script');
   frame.executeJavaScript(fpsScript(settings.fps)).catch(() => {});
 }
 function gameFrames(includePopups = false) {
@@ -474,6 +495,8 @@ function gameFrames(includePopups = false) {
 function gameFrame() { return gameFrames().at(-1); }
 async function downloadGameAssets() {
   const { gameAssetListScript } = require('./game-asset-list');
+  const { isGameAsset, manifestAssets } = require('./game-asset-cache');
+  const cache = getAssetCache();
   const frame = gameFrame();
   if (!frame) throw new Error('Load the game before downloading its assets');
   const { response } = await dialog.showMessageBox(window, {
@@ -494,7 +517,7 @@ async function downloadGameAssets() {
       while (cursor < queue.length && !controller.signal.aborted) {
         const url = queue[cursor++];
         try {
-          const response = await assetCache.prefetch(url, { signal: controller.signal });
+          const response = await cache.prefetch(url, { signal: controller.signal });
           if (!response.ok) throw new Error('Asset unavailable');
           const isManifest = /\/DefaultPackage_[^/]+\.bytes(?:\?|$)/i.test(url);
           const reader = response.body?.getReader();
@@ -522,7 +545,7 @@ async function downloadGameAssets() {
       }
     };
     await Promise.all(Array.from({ length: 8 }, worker));
-    await Promise.all([...assetCache.pending]);
+    await Promise.all([...cache.pending]);
     return `${controller.signal.aborted ? 'Download canceled' : 'Asset download finished'}: ${completed} fetched, ${failed} failed. Cache follows origin rules; discovery may be incomplete.`;
   } finally { assetDownloadController = null; }
 }
@@ -533,6 +556,7 @@ function applyGameOnly() {
   try { host = new URL(game.webContents.getURL()).hostname; } catch { return; }
   if (host !== 'play.games.dmm.co.jp') return;
   lastAmbientColors = null;
+  const { gameOnlyScript } = require('./game-only-script');
   game.webContents.executeJavaScript(gameOnlyScript(settings.gameOnly)).catch(() => {});
 }
 function hexColor(red, green, blue, count) {
@@ -542,7 +566,7 @@ function hexColor(red, green, blue, count) {
 }
 async function refreshAmbient() {
   if (ambientBusy || !settings.gameOnly || !window || window.isDestroyed() ||
-      window.isMinimized() || !game || game.webContents.isDestroyed()) return;
+      window.isMinimized() || window.isVisible?.() === false || !game || game.webContents.isDestroyed()) return;
   if (!game.webContents.getURL().startsWith('https://play.games.dmm.co.jp/')) return;
   ambientBusy = true;
   try {
@@ -594,7 +618,8 @@ function updateAmbientTimer() {
   clearInterval(ambientTimer);
   ambientTimer = undefined;
   lastAmbientColors = null;
-  if (settings.gameOnly && game && !game.webContents.isDestroyed() &&
+  if (settings.gameOnly && window && !window.isDestroyed() && !window.isMinimized() &&
+      game && !game.webContents.isDestroyed() &&
       game.webContents.getURL().startsWith('https://play.games.dmm.co.jp/')) {
     ambientTimer = setInterval(refreshAmbient, 15000);
     refreshAmbient();
@@ -602,6 +627,7 @@ function updateAmbientTimer() {
 }
 function applyOsapiLayout(frame) {
   if (!frame || !frame.url.startsWith('https://osapi.games.dmm.com/')) return;
+  const { osapiLayoutScript } = require('./osapi-layout-script');
   frame.executeJavaScript(osapiLayoutScript(settings.gameOnly)).catch(() => {});
 }
 function updateOsapiLayout() {
@@ -656,7 +682,8 @@ function createWindow() {
   window.contentView.addChildView(game);
   resizeGame();
   window.on('resize', resizeGame);
-  window.on('restore', wakeGameViewSoon);
+  window.on('minimize', () => { clearInterval(ambientTimer); ambientTimer = undefined; });
+  window.on('restore', () => { wakeGameViewSoon(); updateAmbientTimer(); });
   window.on('show', wakeGameViewSoon);
   window.on('close', () => {
     clearInterval(ambientTimer);
@@ -697,38 +724,46 @@ function createWindow() {
   window.show();
 }
 
-let taiwanConverters;
 let gameFonts = null;
+let gameFontsTimer = null;
 const PATCH_CACHE_VERSION = 2;
 const patchedBundles = new Map();
 const patchedBundleWrites = new Set();
 let patchedBundleGeneration = 0;
 function patchedBundlesDir() { return path.join(app.getPath('userData'), 'patched-bundles'); }
-function rememberPatchedBundle(key, bytes) {
-  patchedBundles.delete(key);
-  patchedBundles.set(key, bytes);
-  if (patchedBundles.size > 6) patchedBundles.delete(patchedBundles.keys().next().value);
+function cacheGameFonts(key, fonts) {
+  gameFonts = { key, fonts };
+  clearTimeout(gameFontsTimer);
+  gameFontsTimer = setTimeout(() => { gameFonts = null; }, 30000);
+  gameFontsTimer.unref?.();
 }
 function patchedCacheKey(language, kind, url, validator, fontKey = '') {
-  return crypto.createHash('sha256')
+  return require('node:crypto').createHash('sha256')
     .update(`${PATCH_CACHE_VERSION}\n${language}\n${kind}\n${url}\n${validator}\n${fontKey}`)
     .digest('hex');
 }
-async function readPatchedBundle(key) {
+async function openPatchedBundle(key) {
   const inMemory = patchedBundles.get(key);
-  if (inMemory) { rememberPatchedBundle(key, inMemory); return inMemory; }
-  if (!fs.promises?.readFile) return null;
-  const generation = patchedBundleGeneration;
+  if (inMemory) return { body: inMemory, length: inMemory.length };
+  if (!fs.promises?.stat || typeof fs.createReadStream !== 'function') return null;
+  const file = path.join(patchedBundlesDir(), key + '.bundle');
   try {
-    const bytes = await fs.promises.readFile(path.join(patchedBundlesDir(), key + '.bundle'));
-    if (generation === patchedBundleGeneration) rememberPatchedBundle(key, bytes);
-    return bytes;
+    const stat = await fs.promises.stat(file);
+    const { Readable } = require('node:stream');
+    // Stream straight from disk instead of holding 80+ MB patched bundles in main-process RAM.
+    return { body: Readable.toWeb(fs.createReadStream(file)), length: stat.size };
   } catch { return null; }
 }
 function writePatchedBundle(key, bytes, generation) {
   if (generation !== patchedBundleGeneration) return Promise.resolve();
-  rememberPatchedBundle(key, bytes);
-  if (!fs.promises?.writeFile) return Promise.resolve();
+  if (!fs.promises?.writeFile) {
+    patchedBundles.set(key, bytes);
+    const timer = setTimeout(() => { if (patchedBundles.get(key) === bytes) patchedBundles.delete(key); }, 30000);
+    timer.unref?.();
+    return Promise.resolve();
+  }
+  // Keep in RAM only while the async disk write is in flight, then drop immediately to reclaim RAM.
+  patchedBundles.set(key, bytes);
   const dir = patchedBundlesDir();
   const target = path.join(dir, key + '.bundle');
   const temp = target + '.tmp';
@@ -739,6 +774,7 @@ function writePatchedBundle(key, bytes, generation) {
       await fs.promises.writeFile(temp, bytes);
       if (generation !== patchedBundleGeneration) return;
       await fs.promises.rename(temp, target);
+      if (patchedBundles.get(key) === bytes) patchedBundles.delete(key);
       const names = (await fs.promises.readdir(dir)).filter((name) => /^[a-f0-9]{64}\.bundle$/.test(name));
       if (names.length > 8) {
         const entries = (await Promise.all(names.map(async (name) => {
@@ -748,8 +784,9 @@ function writePatchedBundle(key, bytes, generation) {
         for (const entry of entries.slice(0, entries.length - 8))
           await fs.promises.rm(entry.file, { force: true }).catch(() => {});
       }
-    } catch {}
-    finally { await fs.promises.rm(temp, { force: true }).catch(() => {}); }
+    } catch {
+      if (patchedBundles.get(key) === bytes) patchedBundles.delete(key);
+    } finally { await fs.promises.rm(temp, { force: true }).catch(() => {}); }
   })().finally(() => { patchedBundleWrites.delete(task); });
   patchedBundleWrites.add(task);
   return task;
@@ -757,25 +794,48 @@ function writePatchedBundle(key, bytes, generation) {
 async function clearPatchedBundles() {
   patchedBundleGeneration++;
   patchedBundles.clear();
+  clearTimeout(gameFontsTimer);
   gameFonts = null;
   await Promise.all([...patchedBundleWrites]);
   if (fs.promises?.rm) await fs.promises.rm(patchedBundlesDir(), { recursive: true, force: true }).catch(() => {});
 }
-function taiwanText() {
-  // Loaded only when Traditional Chinese is used; the dictionaries are several megabytes.
-  if (!taiwanConverters) {
-    const OpenCC = require('opencc-js');
-    taiwanConverters = { toTaiwan: OpenCC.Converter({ from: 'cn', to: 'twp' }),
-      toJapanese: OpenCC.Converter({ from: 'tw', to: 'jp' }), toSimplified: OpenCC.Converter({ from: 'tw', to: 'cn' }) };
+function withTaiwanConverters(fn) {
+  // Loaded only on a Traditional Chinese table cache miss, then evicted so ~50+ MB of dictionaries are reclaimed.
+  const resolved = require.resolve('opencc-js');
+  try {
+    const OpenCC = require(resolved);
+    return fn({
+      toTaiwan: OpenCC.Converter({ from: 'cn', to: 'twp' }),
+      toJapanese: OpenCC.Converter({ from: 'tw', to: 'jp' }),
+      toSimplified: OpenCC.Converter({ from: 'tw', to: 'cn' }),
+    });
+  } finally {
+    delete require.cache[resolved];
   }
-  return taiwanConverters;
 }
 async function fontBundleBeside(tableUrl) {
   // Converted text must stay drawable by the game's own fonts, which WebGL cannot fall back from.
   const url = siblingBundleUrl(tableUrl, 'font', bundleCatalog);
   if (!url) return { key: '', load: async () => [], cancel() {} };
+  // Hash-named R18 font URLs already embed the MD5 content hash, so a table cache hit needs zero font I/O.
+  if (bundleSource(url)?.fileNames === 'hash') {
+    return {
+      key: url,
+      async load() {
+        if (gameFonts?.key === url) return gameFonts.fonts;
+        const response = await getAssetCache().fetch(url);
+        if (!response.ok) return [];
+        const { readBundle, fontCoverage } = require('./unity-bundle');
+        const bundle = readBundle(Buffer.from(await response.arrayBuffer()));
+        const fonts = bundle.nodes.flatMap((node) => fontCoverage(node.bytes));
+        cacheGameFonts(url, fonts);
+        return fonts;
+      },
+      cancel() {},
+    };
+  }
   try {
-    const response = await assetCache.fetch(url);
+    const response = await getAssetCache().fetch(url);
     if (!response.ok) return { key: '', load: async () => [], cancel() {} };
     const validator = response.headers.get('etag') || response.headers.get('last-modified') || '';
     const key = validator ? `${url}\n${validator}` : '';
@@ -791,7 +851,7 @@ async function fontBundleBeside(tableUrl) {
         const { readBundle, fontCoverage } = require('./unity-bundle');
         const bundle = readBundle(Buffer.from(await response.arrayBuffer()));
         const fonts = bundle.nodes.flatMap((node) => fontCoverage(node.bytes));
-        if (key) gameFonts = { key, fonts };
+        if (key) cacheGameFonts(key, fonts);
         return fonts;
       },
       cancel() {
@@ -803,10 +863,11 @@ async function fontBundleBeside(tableUrl) {
 // Learns hash-named bundle files from the package manifest beside them. A hash missing after a load
 // means the game updated, so it reloads, at most every 30 seconds. Failures leave files unpatched.
 async function loadBundleCatalog(base) {
-  const current = await assetCache.fetch(new Request(versionUrl(base), { cache: 'no-store' }));
+  const cache = getAssetCache();
+  const current = await cache.fetch(new Request(versionUrl(base), { cache: 'no-store' }));
   if (!current.ok) throw new Error('Package version unavailable');
   const version = (await current.text()).trim();
-  const response = await assetCache.fetch(new Request(manifestUrl(base, version), { cache: 'no-store' }));
+  const response = await cache.fetch(new Request(manifestUrl(base, version), { cache: 'no-store' }));
   if (!response.ok) throw new Error('Package manifest unavailable');
   const bytes = Buffer.from(await response.arrayBuffer());
   if (bytes.length > MAX_MANIFEST) throw new Error('Package manifest too large');
@@ -829,7 +890,7 @@ async function serveBundle(request) {
   // No validators: Unity's cached original then fails revalidation and fetches this response.
   if (request.method === 'HEAD') return new Response(null, { headers: BUNDLE_CORS });
   // Not redirected by the page, so this reuses the asset cache and the session's own fetch.
-  const response = await assetCache.fetch(url);
+  const response = await getAssetCache().fetch(url);
   if (!response.ok) return response;
   const headers = { ...BUNDLE_CORS, 'cache-control': 'no-store',
     'content-type': response.headers.get('content-type') || 'application/octet-stream' };
@@ -842,22 +903,22 @@ async function serveBundle(request) {
   const fontInfo = needsFonts ? await fontBundleBeside(url) : null;
   if (validator && (!needsFonts || fontInfo.key)) {
     const key = patchedCacheKey(language, kind, url, validator, needsFonts ? fontInfo.key : '');
-    const cached = await readPatchedBundle(key);
+    const cached = await openPatchedBundle(key);
     if (cached) {
       response.body?.cancel?.().catch(() => {});
       fontInfo?.cancel();
-      return new Response(cached, { headers: { ...headers, 'content-length': String(cached.length) } });
+      return new Response(cached.body, { headers: { ...headers, 'content-length': String(cached.length) } });
     }
   }
   const original = Buffer.from(await response.arrayBuffer());
-  const effectiveValidator = validator || ('sha256:' + crypto.createHash('sha256').update(original).digest('hex'));
+  const effectiveValidator = validator || ('sha256:' + require('node:crypto').createHash('sha256').update(original).digest('hex'));
   const cacheKey = (!needsFonts || fontInfo.key)
     ? patchedCacheKey(language, kind, url, effectiveValidator, needsFonts ? fontInfo.key : '') : null;
   if (!validator && cacheKey) {
-    const cached = await readPatchedBundle(cacheKey);
+    const cached = await openPatchedBundle(cacheKey);
     if (cached) {
       fontInfo?.cancel();
-      return new Response(cached, { headers: { ...headers, 'content-length': String(cached.length) } });
+      return new Response(cached.body, { headers: { ...headers, 'content-length': String(cached.length) } });
     }
   }
   try {
@@ -869,7 +930,8 @@ async function serveBundle(request) {
       patched = patchSceneBundle(original, language).bytes;
     } else if (needsFonts) {
       const fonts = await fontInfo.load();
-      patched = patchTableBundle(original, (sample) => traditionalConverter(taiwanText(), pickCoverage(fonts, sample))).bytes;
+      patched = withTaiwanConverters((converters) =>
+        patchTableBundle(original, (sample) => traditionalConverter(converters, pickCoverage(fonts, sample))).bytes);
     } else {
       patched = patchTableBundle(original).bytes;
     }
@@ -893,20 +955,11 @@ const REGION_COOKIE_FILTER = {
   ],
   types: ['mainFrame', 'subFrame'],
 };
+const LANGUAGE_BUNDLE_FILTER = { urls: [`https://${OSS_HOST}/*`, `${R18_RESOURCES}*`] };
 
-app.whenReady().then(() => {
-  settings = readSettings();
-  // Keep the DMM login session in this app, not in the user's regular browser.
-  const gameSession = session.fromPartition('persist:criste');
-  gameSession.setSpellCheckerEnabled(false);
-  assetCache = createGameAssetCache(gameSession, path.join(app.getPath('userData'), 'game-assets'));
-  gameSession.cookies.on('changed', (_event, cookie, cause, removed) => {
-    if (!settings.regionCookie || removed || !isDmmRegionCookie(cookie) ||
-        cookie.value === 'ec_mrnhbtk') return;
-    queueRegionCookieUpdate(() => settings.regionCookie
-      ? syncRegionCookie(gameSession.cookies) : Promise.resolve());
-  });
-  if (settings.regionCookie) queueRegionCookieUpdate(() => syncRegionCookie(gameSession.cookies));
+function syncRegionCookieInterceptor() {
+  if (!gameSession) return;
+  if (!settings.regionCookie) { gameSession.webRequest.onBeforeSendHeaders(null); return; }
   gameSession.webRequest.onBeforeSendHeaders(REGION_COOKIE_FILTER, (details, callback) => {
     if (!settings.regionCookie || !isDmmGamePage(details.url)) {
       callback({});
@@ -917,11 +970,12 @@ app.whenReady().then(() => {
     headers[name] = withRegionCookie(headers[name]);
     callback({ requestHeaders: headers });
   });
-  gameSession.protocol.handle(PATCH_SCHEME, (request) => serveBundle(request).catch((error) => {
-    status = `Language patch failed: ${error.message}`;
-    return new Response('Game bundle unavailable', { status: 502 });
-  }));
-  gameSession.webRequest.onBeforeRequest({ urls: [`https://${OSS_HOST}/*`, `${R18_RESOURCES}*`] }, (details, callback) => {
+}
+
+function syncLanguageInterceptor() {
+  if (!gameSession) return;
+  if (settings.gameLanguage === ORIGINAL_LANGUAGE) { gameSession.webRequest.onBeforeRequest(null); return; }
+  gameSession.webRequest.onBeforeRequest(LANGUAGE_BUNDLE_FILTER, (details, callback) => {
     // Only page requests are redirected; the app's own session fetches always reach the server.
     // Unity revalidates cross-origin cache entries with HEAD, so both methods must reach the patch scheme.
     if (!['GET', 'HEAD'].includes(details.method) || !details.webContentsId || settings.gameLanguage === ORIGINAL_LANGUAGE) {
@@ -938,8 +992,32 @@ app.whenReady().then(() => {
     knowBundle(details.url).then(() => callback(patchesBundle(settings.gameLanguage, details.url, bundleCatalog)
       ? { redirectURL: patchUrl(details.url) } : {}), () => callback({}));
   });
+}
+
+app.whenReady().then(() => {
+  settings = readSettings();
+  Menu.setApplicationMenu?.(null);
+  session.defaultSession?.setSpellCheckerEnabled?.(false);
+  // Keep the DMM login session in this app, not in the user's regular browser.
+  gameSession = session.fromPartition('persist:criste');
+  gameSession.setSpellCheckerEnabled(false);
+  gameSession.preconnect?.({ url: 'https://games.dmm.co.jp', numSockets: 2 });
+  gameSession.preconnect?.({ url: 'https://play.games.dmm.co.jp', numSockets: 1 });
+  gameSession.cookies.on('changed', (_event, cookie, cause, removed) => {
+    if (!settings.regionCookie || removed || !isDmmRegionCookie(cookie) ||
+        cookie.value === 'ec_mrnhbtk') return;
+    queueRegionCookieUpdate(() => settings.regionCookie
+      ? syncRegionCookie(gameSession.cookies) : Promise.resolve());
+  });
+  if (settings.regionCookie) queueRegionCookieUpdate(() => syncRegionCookie(gameSession.cookies));
+  syncRegionCookieInterceptor();
+  gameSession.protocol.handle(PATCH_SCHEME, (request) => serveBundle(request).catch((error) => {
+    status = `Language patch failed: ${error.message}`;
+    return new Response('Game bundle unavailable', { status: 502 });
+  }));
+  syncLanguageInterceptor();
   createWindow();
-  updatePresence().catch(() => { status = 'Could not start Discord presence'; });
+  setImmediate(() => updatePresence().catch(() => { status = 'Could not start Discord presence'; }));
   scheduleUpdateChecks();
   app.on('activate', () => { if (BaseWindow.getAllWindows().length === 0) createWindow(); });
 });

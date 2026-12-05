@@ -115,8 +115,18 @@ class GameAssetCache {
     }
     return response;
   }
+  scheduleIndexEviction() {
+    clearTimeout(this.indexTimer);
+    this.indexTimer = setTimeout(() => {
+      if (!this.writing.size && !this.trimTask && !this.indexTask) {
+        this.index = null;
+        this.totalSize = 0;
+      }
+    }, 60000);
+    this.indexTimer.unref?.();
+  }
   async ensureIndex() {
-    if (this.index !== null) return;
+    if (this.index !== null) { this.scheduleIndexEviction(); return; }
     if (!this.indexTask) {
       this.indexTask = (async () => {
         const names = await fs.promises.readdir(this.directory).catch(() => []);
@@ -126,17 +136,17 @@ class GameAssetCache {
         for (let i = 0; i < binNames.length; i += 64) {
           const slice = binNames.slice(i, i + 64);
           const entries = await Promise.all(slice.map(async (name) => {
-            const file = path.join(this.directory, name);
-            try { const stat = await fs.promises.stat(file); return { name, file, size: stat.size, time: stat.mtimeMs }; } catch { return null; }
+            try { const stat = await fs.promises.stat(path.join(this.directory, name)); return { name, size: stat.size, time: stat.mtimeMs }; } catch { return null; }
           }));
           for (const entry of entries) {
             if (!entry) continue;
-            index.set(entry.name, { file: entry.file, size: entry.size, time: entry.time });
+            index.set(entry.name, { size: entry.size, time: entry.time });
             total += entry.size;
           }
         }
         this.index = index;
         this.totalSize = total;
+        this.scheduleIndexEviction();
       })().finally(() => { this.indexTask = null; });
     }
     await this.indexTask;
@@ -164,8 +174,9 @@ class GameAssetCache {
         const name = path.basename(files.body);
         const prev = this.index.get(name);
         if (prev) this.totalSize -= prev.size;
-        this.index.set(name, { file: files.body, size, time: Date.now() });
+        this.index.set(name, { size, time: Date.now() });
         this.totalSize += size;
+        this.scheduleIndexEviction();
         if (this.totalSize > MAX_CACHE) await this.trim();
       } else {
         await this.trim();
@@ -180,9 +191,10 @@ class GameAssetCache {
       const ordered = [...this.index.entries()].sort((a, b) => a[1].time - b[1].time);
       for (const [name, entry] of ordered) {
         if (this.totalSize <= MAX_CACHE) break;
+        const file = path.join(this.directory, name);
         await Promise.all([
-          fs.promises.rm(entry.file, { force: true }).catch(() => {}),
-          fs.promises.rm(entry.file.replace(/\.bin$/, '.json'), { force: true }).catch(() => {}),
+          fs.promises.rm(file, { force: true }).catch(() => {}),
+          fs.promises.rm(file.replace(/\.bin$/, '.json'), { force: true }).catch(() => {}),
         ]);
         this.index.delete(name);
         this.totalSize -= entry.size;
@@ -193,6 +205,7 @@ class GameAssetCache {
   async clear() {
     this.clearing = true;
     this.generation++;
+    clearTimeout(this.indexTimer);
     try {
       await Promise.all([...this.pending]);
       await this.trimTask?.catch(() => {});

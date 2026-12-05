@@ -155,26 +155,30 @@ function readBundle(bytes) {
     const slice = data.subarray(offset, offset + length);
     nodes[n] = { name, flags: nodeFlags, bytes: overlaps ? Buffer.from(slice) : slice };
   }
-  return { prefix: file.subarray(0, start), header: bundle.subarray(0, revision.next), version, flags, hash: info.subarray(0, 16), nodes };
+  // Copy tiny metadata slices so the multi-megabyte compressed input buffer can be GC'd immediately.
+  return {
+    prefix: start ? Buffer.from(file.subarray(0, start)) : Buffer.alloc(0),
+    header: Buffer.from(bundle.subarray(0, revision.next)),
+    version, flags,
+    hash: Buffer.from(info.subarray(0, 16)),
+    nodes,
+  };
 }
 
-// Writes the bundle back uncompressed, which Unity loads without any extra settings.
-function writeBundle({ prefix, header, version, flags, hash, nodes }) {
-  let dataLength = 0;
+function bundleLayout({ prefix, header, version, flags }, nodes, dataLength) {
   let nodeTableLength = 0;
-  for (let n = 0; n < nodes.length; n++) {
-    dataLength += nodes[n].bytes.length;
-    nodeTableLength += 20 + nodes[n].name.length + 1;
-  }
+  for (let n = 0; n < nodes.length; n++) nodeTableLength += 20 + nodes[n].name.length + 1;
   const blockCount = dataLength > 0 ? Math.ceil(dataLength / BLOCK_SIZE) : 1;
   const infoLength = 16 + 4 + blockCount * 10 + 4 + nodeTableLength;
   let headerLength = header.length + 20;
   if (version >= 7) headerLength = align(headerLength, 16);
   let dataStart = headerLength + infoLength;
   if (flags & 0x200) dataStart = align(dataStart, 16);
-  const bundleLength = dataStart + dataLength;
-  const base = prefix.length;
-  const output = Buffer.allocUnsafe(base + bundleLength);
+  return { base: prefix.length, headerLength, infoLength, blockCount, dataStart, bundleLength: dataStart + dataLength };
+}
+
+function writeBundleHeader(output, { prefix, header, flags, hash }, nodes, nodeLengths, layout, dataLength) {
+  const { base, headerLength, infoLength, blockCount, dataStart, bundleLength } = layout;
   if (base) prefix.copy(output, 0);
   header.copy(output, base);
   output.fill(0, base + header.length, base + dataStart);
@@ -194,10 +198,9 @@ function writeBundle({ prefix, header, version, flags, hash, nodes }) {
   }
   output.writeInt32BE(nodes.length, pos); pos += 4;
   let dataOffset = 0;
-  let writeAt = base + dataStart;
   for (let n = 0; n < nodes.length; n++) {
     const node = nodes[n];
-    const len = node.bytes.length;
+    const len = nodeLengths[n];
     output.writeBigInt64BE(BigInt(dataOffset), pos);
     output.writeBigInt64BE(BigInt(len), pos + 8);
     output.writeUInt32BE(node.flags, pos + 16);
@@ -205,9 +208,27 @@ function writeBundle({ prefix, header, version, flags, hash, nodes }) {
     output.write(node.name, pos, node.name.length, 'latin1');
     pos += node.name.length;
     output[pos++] = 0;
-    node.bytes.copy(output, writeAt);
-    writeAt += len;
     dataOffset += len;
+  }
+}
+
+// Writes the bundle back uncompressed, which Unity loads without any extra settings.
+function writeBundle(bundle) {
+  const { nodes } = bundle;
+  let dataLength = 0;
+  const nodeLengths = new Array(nodes.length);
+  for (let n = 0; n < nodes.length; n++) {
+    const len = nodes[n].bytes.length;
+    nodeLengths[n] = len;
+    dataLength += len;
+  }
+  const layout = bundleLayout(bundle, nodes, dataLength);
+  const output = Buffer.allocUnsafe(layout.base + layout.bundleLength);
+  writeBundleHeader(output, bundle, nodes, nodeLengths, layout, dataLength);
+  let writeAt = layout.base + layout.dataStart;
+  for (let n = 0; n < nodes.length; n++) {
+    nodes[n].bytes.copy(output, writeAt);
+    writeAt += nodeLengths[n];
   }
   return output;
 }
@@ -263,7 +284,7 @@ function readTextAssets(file) {
 }
 
 // Replaces TextAsset contents by name and moves the following objects to keep 8-byte alignment.
-function replaceTextAssets(file, replacements) {
+function replaceTextAssets(file, replacements, bundleWrapper = null) {
   const { dataOffset, objects } = readSerialized(file);
   let changed = 0;
   const bytes = rewriteObjects(file, dataOffset, objects, (object, body) => {
@@ -283,11 +304,11 @@ function replaceTextAssets(file, replacements) {
       }
     }
     return body;
-  });
+  }, bundleWrapper);
   return { bytes, changed };
 }
 
-function rewriteObjects(file, dataOffset, objects, replace) {
+function rewriteObjects(file, dataOffset, objects, replace, bundleWrapper = null) {
   const ordered = [...objects].sort((a, b) => a.start - b.start);
   const bodies = new Array(ordered.length);
   let end = 0, position = 0;
@@ -301,18 +322,27 @@ function rewriteObjects(file, dataOffset, objects, replace) {
     end = object.start + object.size;
   }
   if (dataOffset + end !== file.length) throw new Error('Unexpected serialized file size');
-  const output = Buffer.allocUnsafe(dataOffset + position);
-  file.copy(output, 0, 0, dataOffset);
-  let writeAt = dataOffset;
+  const serializedLen = dataOffset + position;
+  let output, baseOffset = 0;
+  if (bundleWrapper && bundleWrapper.nodes.length === 1) {
+    const layout = bundleLayout(bundleWrapper, bundleWrapper.nodes, serializedLen);
+    baseOffset = layout.base + layout.dataStart;
+    output = Buffer.allocUnsafe(baseOffset + serializedLen);
+    writeBundleHeader(output, bundleWrapper, bundleWrapper.nodes, [serializedLen], layout, serializedLen);
+  } else {
+    output = Buffer.allocUnsafe(serializedLen);
+  }
+  file.copy(output, baseOffset, 0, dataOffset);
+  let writeAt = baseOffset + dataOffset;
   for (let i = 0; i < bodies.length; i++) {
     const { object, body, start, pad } = bodies[i];
     if (pad) { output.fill(0, writeAt, writeAt + pad); writeAt += pad; }
     body.copy(output, writeAt);
     writeAt += body.length;
-    output.writeBigInt64LE(BigInt(start), object.entry + 8);
-    output.writeUInt32LE(body.length, object.entry + 16);
+    output.writeBigInt64LE(BigInt(start), baseOffset + object.entry + 8);
+    output.writeUInt32LE(body.length, baseOffset + object.entry + 16);
   }
-  output.writeBigInt64BE(BigInt(dataOffset + position), 24);
+  output.writeBigInt64BE(BigInt(serializedLen), baseOffset + 24);
   return output;
 }
 
@@ -330,6 +360,8 @@ function fontFamilyField(family) {
 function patchFontBundle(bytes) {
   const bundle = readBundle(bytes);
   let patched = 0;
+  let directOutput = null;
+  const singleNode = bundle.nodes.length === 1;
   for (const node of bundle.nodes.filter((node) => /^CAB-[0-9a-f]{32}$/i.test(node.name))) {
     const file = node.bytes;
     const { dataOffset, objects } = readSerialized(file);
@@ -346,7 +378,7 @@ function patchFontBundle(bytes) {
     const reference = Buffer.alloc(16);
     reference.writeInt32LE(1); // One fallback, file ID zero, path ID from this serialized file.
     file.copy(reference, 8, target.entry, target.entry + 8);
-    node.bytes = rewriteObjects(file, dataOffset, objects, (object, body) => {
+    const rewritten = rewriteObjects(file, dataOffset, objects, (object, body) => {
       if (object.classId !== 128 || body.length < 14 || body.readUInt32LE(body.length - 10) !== 0) return body;
       const family = families.find((field) => body.subarray(-10 - field.length, -10).equals(field));
       if (!family) return body;
@@ -355,10 +387,12 @@ function patchFontBundle(bytes) {
       const names = Buffer.from([2, 0, 0, 0]);
       patched++;
       return Buffer.concat([body.subarray(0, count), names, family, fallback, reference, body.subarray(-6)]);
-    });
+    }, singleNode ? bundle : null);
+    if (singleNode) { directOutput = rewritten; node.bytes = null; }
+    else node.bytes = rewritten;
   }
   if (!patched) throw new Error('Compatible Simplified Chinese font fallback layout not found');
-  return writeBundle(bundle);
+  return directOutput || writeBundle(bundle);
 }
 
 const TAG_CMAP_BUF = Buffer.from('cmap', 'latin1');
