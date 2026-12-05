@@ -14,9 +14,13 @@ function playerWindowTitle(originalTitle, player, updateNotice = null) {
 }
 
 function attachPlayerWindowTitle(window, originalTitle = DEFAULT_WINDOW_TITLE) {
-  let player = null, updateNotice = null;
+  let player = null, updateNotice = null, lastTitle = null;
   const apply = () => {
-    if (!window.isDestroyed()) window.setTitle(playerWindowTitle(originalTitle, player, updateNotice));
+    if (window.isDestroyed()) return;
+    const next = playerWindowTitle(originalTitle, player, updateNotice);
+    if (next === lastTitle) return;
+    lastTitle = next;
+    window.setTitle(next);
   };
   window.webContents.on('page-title-updated', (event, title) => {
     event.preventDefault(); originalTitle = title || DEFAULT_WINDOW_TITLE; apply();

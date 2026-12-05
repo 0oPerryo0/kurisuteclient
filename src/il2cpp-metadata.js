@@ -71,44 +71,51 @@ function parseMetadata(data) {
   }
   const count = (table, size) => tables[table].size / size;
   const record = (table, size, index) => tables[table].offset + size * index;
-  const types = [];
-  for (let i = 0; i < count('typeDefinitions', typeSize); i++) {
-    const p = record('typeDefinitions', typeSize, i);
-    types.push({
-      name: str(data.readUInt32LE(p)), namespace: str(data.readUInt32LE(p + 4)),
-      methodStart: data.readInt32LE(p + 36), methodCount: data.readUInt16LE(p + 64),
-    });
-  }
+  const typeCount = count('typeDefinitions', typeSize);
+  const methodCount = count('methods', methodSize);
+  const paramTotal = count('parameters', parameterSize);
   const images = [];
-  for (let i = 0; i < count('images', imageSize); i++) {
+  for (let i = 0, imgCount = count('images', imageSize); i < imgCount; i++) {
     const p = record('images', imageSize, i);
     images.push({ name: str(data.readUInt32LE(p)), start: data.readInt32LE(p + 8),
       count: data.readUInt32LE(p + 12) });
   }
   const wanted = /timecommands|timescale|gamespeed|battlespeed|speedmanager/i;
   const declarations = [];
-  for (let i = 0; i < types.length; i++) {
-    const type = types[i];
-    if (type.methodCount > 1000 || (type.methodCount && type.methodStart < 0) ||
-        type.methodStart + type.methodCount > count('methods', methodSize))
+  const paramStartOff = version >= 31 ? 16 : 12;
+  const flagsOff = version >= 31 ? 28 : 24;
+  const paramCountOff = version >= 31 ? 34 : 30;
+  for (let i = 0; i < typeCount; i++) {
+    const tp = record('typeDefinitions', typeSize, i);
+    const mStart = data.readInt32LE(tp + 36);
+    const mCount = data.readUInt16LE(tp + 64);
+    if (mCount > 1000 || (mCount && mStart < 0) || mStart + mCount > methodCount)
       throw new Error('Invalid IL2CPP method range');
-    const image = images.find((entry) => i >= entry.start && i < entry.start + entry.count);
-    for (let j = 0; j < type.methodCount; j++) {
-      const p = record('methods', methodSize, type.methodStart + j);
+    if (!mCount) continue;
+    const typeName = str(data.readUInt32LE(tp));
+    const typeMatches = wanted.test(typeName || '');
+    let typeNamespace, imageName, resolvedMeta = false;
+    for (let j = 0; j < mCount; j++) {
+      const p = record('methods', methodSize, mStart + j);
       const name = str(data.readUInt32LE(p));
-      if (!wanted.test(type.name || '') && !wanted.test(name || '')) continue;
-      const paramStart = data.readInt32LE(p + (version >= 31 ? 16 : 12));
-      const flags = data.readUInt16LE(p + (version >= 31 ? 28 : 24));
-      const paramCount = data.readUInt16LE(p + (version >= 31 ? 34 : 30));
-      if (paramCount > 16 || paramStart < 0 ||
-          paramStart + paramCount > count('parameters', parameterSize)) continue;
+      if (!typeMatches && !wanted.test(name || '')) continue;
+      const paramStart = data.readInt32LE(p + paramStartOff);
+      const flags = data.readUInt16LE(p + flagsOff);
+      const paramCount = data.readUInt16LE(p + paramCountOff);
+      if (paramCount > 16 || paramStart < 0 || paramStart + paramCount > paramTotal) continue;
+      if (!resolvedMeta) {
+        resolvedMeta = true;
+        typeNamespace = str(data.readUInt32LE(tp + 4));
+        const image = images.find((entry) => i >= entry.start && i < entry.start + entry.count);
+        imageName = image?.name || null;
+      }
       const parameters = [];
       for (let k = 0; k < paramCount; k++) {
         const q = record('parameters', parameterSize, paramStart + k);
         parameters.push({ name: str(data.readUInt32LE(q)), typeIndex: data.readInt32LE(q + 8) });
       }
-      declarations.push({ assembly: image?.name || null, namespace: type.namespace,
-        type: type.name, method: name, static: !!(flags & 0x10),
+      declarations.push({ assembly: imageName, namespace: typeNamespace,
+        type: typeName, method: name, static: !!(flags & 0x10),
         public: (flags & 7) === 6, returnTypeIndex: data.readInt32LE(p + 8), parameters });
       if (declarations.length >= 120) break;
     }
@@ -140,7 +147,7 @@ function parseMetadata(data) {
       : 'Instance method. SendMessage can reach it only if an active GameObject has this component.',
   } : null;
   return {
-    version, typeCount: types.length, methodCount: count('methods', methodSize),
+    version, typeCount, methodCount,
     bridge, literals, declarations,
   };
 }

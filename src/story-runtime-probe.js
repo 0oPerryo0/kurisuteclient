@@ -31,39 +31,78 @@ function storyRuntimeProbeScript() {
       }
       return null;
     };
-    let words;
-    const scan = async (name, step, visit) => {
+    let words = new Uint32Array(heap.buffer, heap.byteOffset, Math.floor(heap.length / 4));
+    let f64 = (heap.byteOffset & 7) === 0 ? new Float64Array(heap.buffer, heap.byteOffset, heap.length >>> 3) : null;
+    const refreshHeap = () => {
+      if (performance.now() - started > 120000) { stopped = true; return false; }
+      const current = module?.HEAPU8;
+      if (!current || current.length < limit) { stopped = true; heapChanged = true; return false; }
+      if (current !== heap) {
+        heapChanged = true; heap = current;
+        words = new Uint32Array(heap.buffer, heap.byteOffset, Math.floor(heap.length / 4));
+        f64 = (heap.byteOffset & 7) === 0 ? new Float64Array(heap.buffer, heap.byteOffset, heap.length >>> 3) : null;
+      }
+      return true;
+    };
+    const needlesByFirst = new Array(256);
+    for (const term of terms) {
+      const codes = new Uint8Array(term.length);
+      for (let i = 0; i < term.length; i++) codes[i] = term.charCodeAt(i);
+      const first = codes[0];
+      if (!needlesByFirst[first]) needlesByFirst[first] = [];
+      needlesByFirst[first].push({ term, codes, len: codes.length });
+    }
+    {
       let scanned = 0;
       for (let offset = 0; offset < limit; offset += 4 * 1024 * 1024) {
-        if (performance.now() - started > 120000) { stopped = true; break; }
-        const current = module?.HEAPU8;
-        if (!current || current.length < limit) { stopped = true; heapChanged = true; break; }
-        if (current !== heap) { heapChanged = true; heap = current; }
-        words = new Uint32Array(heap.buffer, heap.byteOffset, Math.floor(heap.length / 4));
+        if (!refreshHeap()) break;
+        const h = heap, f = f64;
         const end = Math.min(limit, offset + 4 * 1024 * 1024);
-        for (let at = offset; at < end; at += step) visit(at, step === 4 ? words[at >>> 2] : heap[at]);
+        const fastEnd = f ? (end & ~7) : 0;
+        for (let at = offset; at < end; at++) {
+          if (f && (at & 7) === 0) {
+            while (at < fastEnd && f[at >>> 3] === 0) at += 8;
+            if (at >= end) break;
+          }
+          const items = needlesByFirst[h[at]];
+          if (!items) continue;
+          for (let k = 0; k < items.length; k++) {
+            const { term, codes, len } = items[k];
+            if (hits[term].length >= 32 || at + len >= limit || h[at + len] !== 0) continue;
+            // .NET #Strings may share suffixes: UIPlotWin can start inside BaseUIPlotWin.
+            let match = true;
+            for (let j = 1; j < len; j++) if (h[at + j] !== codes[j]) { match = false; break; }
+            if (match) { hits[term].push(at); nameMap.set(at, term); }
+          }
+        }
+        scanned = end;
+        if (end < limit) await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+      passes.push({ name: 'exact names', bytesScanned: scanned });
+    }
+    const scanWords = async (name, minVal, maxVal, onMatch) => {
+      let scanned = 0;
+      const active = minVal <= maxVal;
+      for (let offset = 0; offset < limit; offset += 4 * 1024 * 1024) {
+        if (!refreshHeap()) break;
+        const end = Math.min(limit, offset + 4 * 1024 * 1024);
+        if (active) {
+          const w = words;
+          const wStart = offset >>> 2, wEnd = end >>> 2;
+          for (let wi = wStart; wi < wEnd; wi++) {
+            const value = w[wi];
+            if (value >= minVal && value <= maxVal) onMatch(wi * 4, value);
+          }
+        }
         scanned = end;
         if (end < limit) await new Promise((resolve) => setTimeout(resolve, 0));
       }
       passes.push({ name, bytesScanned: scanned });
     };
-    const needles = terms.map((term) => ({ term, codes: [...term].map((x) => x.charCodeAt(0)) }));
-    await scan('exact names', 1, (at, byte) => {
-      if (byte !== 85 && byte !== 66 && byte !== 73 && byte !== 84 && byte !== 83) return;
-      for (const { term, codes } of needles) {
-        if (byte !== codes[0] || hits[term].length >= 32 ||
-            at + codes.length >= limit || heap[at + codes.length] !== 0) continue;
-        // .NET #Strings may share suffixes: UIPlotWin can start inside BaseUIPlotWin.
-        let match = true;
-        for (let i = 1; i < codes.length; i++) if (heap[at + i] !== codes[i]) { match = false; break; }
-        if (match) { hits[term].push(at); nameMap.set(at, term); }
-      }
-    });
     const addresses = [...nameMap.keys()];
     const minName = addresses.length ? Math.min(...addresses) : Infinity;
     const maxName = addresses.length ? Math.max(...addresses) : -1;
-    if (!stopped) await scan('name references and class layouts', 4, (at, value) => {
-      if (value < minName || value > maxName) return;
+    if (!stopped) await scanWords('name references and class layouts', minName, maxName, (at, value) => {
       const name = nameMap.get(value);
       if (!name) return;
       const refs = nameReferences[name];
@@ -81,8 +120,7 @@ function storyRuntimeProbeScript() {
       }
     });
     const classMap = new Map(classes.map((item) => [item.address, item]));
-    if (!stopped) await scan('field and method candidates', 4, (at, value) => {
-      if (value < minName || value > maxName) return;
+    if (!stopped) await scanWords('field and method candidates', classes.length ? minName : Infinity, classes.length ? maxName : -1, (at, value) => {
       const name = nameMap.get(value);
       if (!name) return;
       if (/^(?:Img_|Text_)/.test(name) && fields.length < 120) {
@@ -103,6 +141,13 @@ function storyRuntimeProbeScript() {
     const classAddresses = [...classMap.keys()];
     const minClass = classAddresses.length ? Math.min(...classAddresses) : Infinity;
     const maxClass = classAddresses.length ? Math.max(...classAddresses) : -1;
+    const fieldsByClass = new Map();
+    const basePlotFields = [];
+    for (const field of fields) {
+      if (!fieldsByClass.has(field.classAddress)) fieldsByClass.set(field.classAddress, []);
+      fieldsByClass.get(field.classAddress).push(field);
+      if (field.owner === 'BaseUIPlotWin') basePlotFields.push(field);
+    }
     const uiLink = (at, field) => {
       const target = word(at + field.offset);
       if (!target || target + 12 >= heap.length || target % 4) return { field: field.name, offset: field.offset, plausibleUiObject: false };
@@ -115,15 +160,15 @@ function storyRuntimeProbeScript() {
         ...(plausible ? { targetAddress: target, targetType: type, targetNamespace: namespace,
           nativeObjectPointerPresent: !!word(target + 8) } : {}) };
     };
-    if (!stopped && classes.length) await scan('object candidates', 4, (at, value) => {
-      if (value < minClass || value > maxClass) return;
+    if (!stopped && classes.length) await scanWords('object candidates', minClass, maxClass, (at, value) => {
       const owner = classMap.get(value);
       if (!owner || objects.length >= 120) return;
       // Candidate managed object header: klass pointer, null monitor.
       if (word(at + 4) !== 0) return;
-      const links = fields.filter((field) => field.classAddress === owner.address ||
-        (owner.type === 'UIPlotWin' && field.owner === 'BaseUIPlotWin'))
-        .map((field) => uiLink(at, field));
+      const own = fieldsByClass.get(owner.address) || [];
+      const relevant = owner.type === 'UIPlotWin' && basePlotFields.length
+        ? [...new Set([...own, ...basePlotFields])] : own;
+      const links = relevant.map((field) => uiLink(at, field));
       objects.push({ address: at, type: owner.type, classAddress: owner.address,
         plausibleUiLinkCount: links.filter((link) => link.plausibleUiObject).length,
         dialogueFieldLinks: links });

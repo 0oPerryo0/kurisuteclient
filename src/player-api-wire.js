@@ -71,6 +71,7 @@ async function summarizePlayerWire(bytes, onPlayer, includeNickname = false) {
   const wire = { byteLength: bytes.byteLength, decodingSteps: [] };
   const empty = (format) => ({ format, wire, fields: [], candidates: [] });
   if (bytes.byteLength > MAX_BODY) return empty('oversized');
+  const decoder = summarizePlayerWire._dec || (summarizePlayerWire._dec = new TextDecoder('utf-8', { fatal: true }));
   let current = bytes;
   for (let layer = 0; layer < 4; layer++) {
     const gzip = current[0] === 31 && current[1] === 139;
@@ -84,7 +85,7 @@ async function summarizePlayerWire(bytes, onPlayer, includeNickname = false) {
       continue;
     }
     let text;
-    try { text = new TextDecoder('utf-8', { fatal: true }).decode(current); } catch {}
+    try { text = decoder.decode(current); } catch {}
     if (text !== undefined) {
       const summary = summarizePlayerJson(text);
       if (summary.format === 'json') {
@@ -103,7 +104,9 @@ async function summarizePlayerWire(bytes, onPlayer, includeNickname = false) {
           const normalized = compact.replace(/-/g, '+').replace(/_/g, '/');
           const binary = atob(normalized.padEnd(Math.ceil(normalized.length / 4) * 4, '='));
           wire.decodingSteps.push(/[-_]/.test(compact) ? 'base64url' : 'base64');
-          current = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+          const out = new Uint8Array(binary.length);
+          for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+          current = out;
           continue;
         } catch {}
       }

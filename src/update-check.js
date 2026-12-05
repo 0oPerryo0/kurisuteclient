@@ -56,14 +56,26 @@ async function downloadAsset(fetcher, asset, directory, onProgress = () => {}) {
   let received = 0;
   await fs.promises.mkdir(directory, { recursive: true });
   const file = await fs.promises.open(temp, 'w');
+  const pending = [];
+  let pendingBytes = 0;
+  const flush = async () => {
+    if (!pending.length) return;
+    const data = pending.length === 1 ? pending[0] : Buffer.concat(pending, pendingBytes);
+    pending.length = 0;
+    pendingBytes = 0;
+    await file.write(data);
+  };
   try {
     for await (const chunk of response.body) {
       received += chunk.length;
       if (received > asset.size) throw new Error('Download is larger than the release asset');
       hash.update(chunk);
-      await file.write(chunk);
+      pending.push(chunk);
+      pendingBytes += chunk.length;
+      if (pendingBytes >= 1024 * 1024) await flush();
       onProgress(received / asset.size);
     }
+    await flush();
     await file.close();
     if (received !== asset.size) throw new Error('Download is incomplete');
     if (asset.sha256 && hash.digest('hex') !== asset.sha256) throw new Error('Download does not match the release checksum');

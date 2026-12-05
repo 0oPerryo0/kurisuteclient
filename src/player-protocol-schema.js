@@ -15,8 +15,11 @@ function playerProtocolSchemaScript() {
       heap = module.HEAPU8;
       if (!heap || heap.length < limit) { stoppedEarly = true; break; }
       const end = Math.min(limit, offset + 4 * 1024 * 1024);
-      for (let at = offset; at < end; at++) {
-        if (heap[at] !== 77 || heap[at + 1] !== 90) continue;
+      for (let at = heap.indexOf(77, offset); at >= 0 && at < end; at = heap.indexOf(77, at + 1)) {
+        if (at + 64 > limit || heap[at + 1] !== 90) continue;
+        const pe = (heap[at + 60] | heap[at + 61] << 8 | heap[at + 62] << 16 | heap[at + 63] << 24) >>> 0;
+        if (pe > 4096 || at + pe + 4 > limit ||
+            heap[at + pe] !== 80 || heap[at + pe + 1] !== 69 || heap[at + pe + 2] !== 0 || heap[at + pe + 3] !== 0) continue;
         const report = inspect(heap, at, 'player-protocol');
         if (!report || !report.protocolTypes.length) continue;
         const fingerprint = JSON.stringify(report.protocolTypes.map((item) => [item.namespace, item.type]));

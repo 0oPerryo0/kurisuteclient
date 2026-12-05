@@ -49,30 +49,60 @@ async function decodedBytes(bytes, name, nodeVersion = process.versions.node) {
   return { bytes: Buffer.concat(chunks, size), format: gzip ? 'gzip' : 'brotli', truncated };
 }
 
-async function inspectAsset(bytes, name, nodeVersion) {
-  const decoded = await decodedBytes(bytes, name, nodeVersion);
-  const content = decoded.bytes.toString('latin1');
-  const lower = content.toLowerCase();
+const TERM_SPECS = TERMS.map((term) => {
+  const codes = new Uint8Array(term.length);
+  const isLetter = new Uint8Array(term.length);
+  for (let i = 0; i < term.length; i++) {
+    const c = term.charCodeAt(i);
+    codes[i] = c;
+    isLetter[i] = c >= 97 && c <= 122 ? 1 : 0;
+  }
+  const lo0 = codes[0];
+  const hi0 = isLetter[0] ? lo0 - 32 : lo0;
+  return { term, codes, isLetter, len: term.length, lo0, hi0 };
+});
+
+function inspectDecodedAsset(decoded, rawBytes) {
+  const buf = Buffer.isBuffer(decoded.bytes) ? decoded.bytes : Buffer.from(decoded.bytes);
+  const bufLen = buf.length;
   const hits = [];
-  for (const term of TERMS) {
-    let index = -1;
+  for (let t = 0; t < TERM_SPECS.length && hits.length < 80; t++) {
+    const { term, codes, isLetter, len, lo0, hi0 } = TERM_SPECS[t];
+    let pLo = buf.indexOf(lo0, 0);
+    let pHi = hi0 === lo0 ? -1 : buf.indexOf(hi0, 0);
     let found = 0;
-    while ((index = lower.indexOf(term, index + 1)) !== -1 && found++ < 10 && hits.length < 80) {
+    while ((pLo >= 0 || pHi >= 0) && found < 10 && hits.length < 80) {
+      const index = pLo >= 0 && (pHi < 0 || pLo < pHi) ? pLo : pHi;
+      if (index === pLo) pLo = buf.indexOf(lo0, index + 1);
+      if (index === pHi) pHi = buf.indexOf(hi0, index + 1);
+      if (index + len > bufLen) break;
+      let matched = true;
+      for (let k = 1; k < len; k++) {
+        const b = buf[index + k];
+        if (isLetter[k] ? (b | 32) !== codes[k] : b !== codes[k]) { matched = false; break; }
+      }
+      if (!matched) continue;
+      found++;
       hits.push({
         term, offset: index,
-        around: content.slice(Math.max(0, index - 35), index + term.length + 35)
+        around: buf.toString('latin1', index > 35 ? index - 35 : 0, Math.min(bufLen, index + len + 35))
           .replace(/[^\x20-\x7e]/g, ' ').trim(),
       });
     }
   }
   return {
-    compressedBytes: bytes.length,
-    decodedBytes: decoded.bytes.length,
+    compressedBytes: rawBytes.length,
+    decodedBytes: bufLen,
     format: decoded.format,
     truncated: decoded.truncated,
-    magic: bytes.subarray(0, 8).toString('hex'),
+    magic: rawBytes.subarray(0, 8).toString('hex'),
     hits,
   };
 }
 
-module.exports = { inspectAsset, decodedBytes, brotliPatched };
+async function inspectAsset(bytes, name, nodeVersion) {
+  const decoded = await decodedBytes(bytes, name, nodeVersion);
+  return inspectDecodedAsset(decoded, bytes);
+}
+
+module.exports = { inspectAsset, inspectDecodedAsset, decodedBytes, brotliPatched };

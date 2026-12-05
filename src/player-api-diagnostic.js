@@ -35,8 +35,19 @@ function safeEndpoint(value) {
 }
 
 function summarizePlayerJson(text) {
-  if (text.length > MAX_BODY || new TextEncoder().encode(text).byteLength > MAX_BODY)
+  if (text.length > MAX_BODY || (text.length * 3 > MAX_BODY && new TextEncoder().encode(text).byteLength > MAX_BODY))
     return { format: 'oversized', fields: [], candidates: [] };
+  let i = 0;
+  const len = text.length;
+  while (i < len) {
+    const c = text.charCodeAt(i);
+    if (c === 32 || c === 9 || c === 10 || c === 13) i++;
+    else break;
+  }
+  if (i >= len) return { format: 'non-json', fields: [], candidates: [] };
+  const first = text.charCodeAt(i);
+  if (first !== 123 && first !== 91 && first !== 34 && first !== 116 && first !== 102 && first !== 110 && first !== 45 && (first < 48 || first > 57))
+    return { format: 'non-json', fields: [], candidates: [] };
   let data;
   try { data = JSON.parse(text); } catch { return { format: 'non-json', fields: [], candidates: [] }; }
   return summarizePlayerData(data);

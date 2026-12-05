@@ -23,32 +23,45 @@ function gameOnlyScript(enabled) {
         previous.clear();
         stage = null;
       };
+      let lastIframeCount = -1;
+      const adPattern = /google|doubleclick|googletagmanager|recaptcha|twitter/i;
       const candidate = () => {
-        const frames = [...document.querySelectorAll('iframe')].filter((frame) => {
-          const rect = frame.getBoundingClientRect();
+        const iframes = document.getElementsByTagName('iframe');
+        let bestFrame = null, bestArea = 0;
+        for (let i = 0; i < iframes.length; i++) {
+          const frame = iframes[i];
           const src = frame.getAttribute('src') || '';
-          return rect.width >= 480 && rect.height >= 320 &&
-            !/google|doubleclick|googletagmanager|recaptcha|twitter/i.test(src);
-        });
-        if (frames.length) return frames.sort((a, b) =>
-          b.getBoundingClientRect().width * b.getBoundingClientRect().height -
-          a.getBoundingClientRect().width * a.getBoundingClientRect().height)[0];
+          if (adPattern.test(src)) continue;
+          const rect = frame.getBoundingClientRect();
+          if (rect.width >= 480 && rect.height >= 320) {
+            const area = rect.width * rect.height;
+            if (area > bestArea) { bestArea = area; bestFrame = frame; }
+          }
+        }
+        if (bestFrame) return bestFrame;
         // Some games draw directly on the play page instead of in an iframe.
-        const canvases = [...document.querySelectorAll('canvas')].filter((canvas) => {
+        const canvases = document.getElementsByTagName('canvas');
+        let bestCanvas = null;
+        bestArea = 0;
+        for (let i = 0; i < canvases.length; i++) {
+          const canvas = canvases[i];
           const rect = canvas.getBoundingClientRect();
-          return rect.width >= 480 && rect.height >= 320;
-        });
-        const canvas = canvases.sort((a, b) =>
-          b.getBoundingClientRect().width * b.getBoundingClientRect().height -
-          a.getBoundingClientRect().width * a.getBoundingClientRect().height)[0];
-        return canvas?.parentElement || null;
+          if (rect.width >= 480 && rect.height >= 320) {
+            const area = rect.width * rect.height;
+            if (area > bestArea) { bestArea = area; bestCanvas = canvas; }
+          }
+        }
+        return bestCanvas?.parentElement || null;
       };
       const update = () => {
         scheduled = false;
         if (!document.body) return;
-        if (!window[key].enabled) { if (previous.size) restore(); return; }
+        if (!window[key].enabled) { if (previous.size) restore(); lastIframeCount = -1; return; }
+        const iframeCount = document.getElementsByTagName('iframe').length;
+        if (stage && stage.isConnected && stage.tagName === 'IFRAME' && iframeCount === lastIframeCount) return;
         const found = candidate();
-        if (!found) { if (previous.size) restore(); return; }
+        if (!found) { if (previous.size) restore(); lastIframeCount = -1; return; }
+        lastIframeCount = iframeCount;
         if (found === stage) return;
         const rect = found.getBoundingClientRect();
         const ratio = Math.min(2.5, Math.max(0.5, rect.width / rect.height));

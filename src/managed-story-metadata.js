@@ -8,15 +8,16 @@ function inspectManagedStoryAssembly(heap, base, mode = 'story') {
     const u16 = (p) => { check(p, 2); return heap[base + p] | heap[base + p + 1] << 8; };
     const u32 = (p) => { check(p, 4); return (u16(p) | u16(p + 2) << 16) >>> 0; };
     const text = (p, limit = 100) => {
-      check(p, 1);
-      let value = '';
-      for (let i = 0; i < limit; i++) {
-        check(p + i, 1);
-        const byte = heap[base + p + i];
-        if (!byte) return value;
+      if (!Number.isInteger(p) || p < 0 || p >= max) throw new Error('Outside PE image');
+      const end = Math.min(max, p + limit);
+      const start = base + p;
+      let i = p;
+      for (; i < end; i++) {
+        const byte = heap[base + i];
+        if (!byte) return String.fromCharCode.apply(null, heap.subarray(start, base + i));
         if (byte < 32 || byte > 126) return null;
-        value += String.fromCharCode(byte);
       }
+      if (i >= max && end < p + limit) throw new Error('Outside PE image');
       return null;
     };
     if (u16(0) !== 0x5a4d) return null;
@@ -29,13 +30,15 @@ function inspectManagedStoryAssembly(heap, base, mode = 'story') {
     if (![0x10b, 0x20b].includes(magic)) return null;
     const directory = optional + (magic === 0x10b ? 96 : 112);
     const sections = optional + u16(pe + 20);
+    const sectionTable = new Array(count);
+    for (let i = 0; i < count; i++) {
+      const p = sections + i * 40;
+      sectionTable[i] = { va: u32(p + 12), rawSize: u32(p + 16), rawPtr: u32(p + 20) };
+    }
     const rvaToOffset = (rva) => {
       for (let i = 0; i < count; i++) {
-        const p = sections + i * 40;
-        const virtualAddress = u32(p + 12);
-        const rawSize = u32(p + 16);
-        if (rva >= virtualAddress && rva - virtualAddress < rawSize)
-          return u32(p + 20) + rva - virtualAddress;
+        const s = sectionTable[i];
+        if (rva >= s.va && rva - s.va < s.rawSize) return s.rawPtr + rva - s.va;
       }
       throw new Error('RVA not in file-backed section');
     };
@@ -179,18 +182,25 @@ function inspectManagedStoryAssembly(heap, base, mode = 'story') {
         } catch { return null; }
       };
       const protocolTypes = [];
+      const fieldIdxSize = indexSize(4), fieldIdxOffset = sizes[2] - indexSize(6) - fieldIdxSize;
       for (let i = 0; i < rows[2]; i++) {
         const p = starts[2] + i * sizes[2];
         const type = str(p + 4), namespace = str(p + 4 + stringSize);
         if (!type || /^Google[.]Protobuf/.test(namespace || '')) continue;
-        const at = sizes[2] - indexSize(6) - indexSize(4);
-        const first = index(p + at, indexSize(4));
-        const next = i + 1 < rows[2] ? index(p + sizes[2] + at, indexSize(4)) : rows[4] + 1;
+        const first = index(p + fieldIdxOffset, fieldIdxSize);
+        const next = i + 1 < rows[2] ? index(p + sizes[2] + fieldIdxOffset, fieldIdxSize) : rows[4] + 1;
         if (!first || first > next || next > rows[4] + 1 || next - first > 8192) continue;
         const members = [];
+        const byNormalized = new Map();
         for (let row = first; row < next; row++) {
           const q = starts[4] + (row - 1) * sizes[4];
-          members.push({ row, at: q, name: str(q + 2), flags: u16(q) });
+          const name = str(q + 2);
+          const member = { row, at: q, name, flags: u16(q) };
+          members.push(member);
+          if (name) {
+            const norm = name.replace(/^_+|_+$/g, '').toLowerCase();
+            if (!byNormalized.has(norm)) byNormalized.set(norm, member);
+          }
         }
         const fields = [];
         for (const member of members) {
@@ -198,7 +208,7 @@ function inspectManagedStoryAssembly(heap, base, mode = 'story') {
           const number = constantNumbers.get(member.row);
           if (!number) continue;
           const name = member.name.slice(0, -11);
-          const backing = members.find((item) => item.name?.replace(/^_+|_+$/g, '').toLowerCase() === name.toLowerCase());
+          const backing = byNormalized.get(name.toLowerCase());
           fields.push({ name, number, ...(backing ? fieldSignature(backing.at + 2 + stringSize) : {}) });
         }
         if (fields.length && protocolTypes.length < 1500) protocolTypes.push({ type, namespace, fields });
@@ -224,13 +234,17 @@ function inspectManagedStoryAssembly(heap, base, mode = 'story') {
         selectionLimitReached: selected.size >= 250,
         note: 'Field numbers are read from managed metadata Constant rows, and types from field signatures. No runtime object values or methods are read or called. Matching message names still needs verification.' } : null;
     }
+    const methodIdxSize = indexSize(6), methodIdxOffset = sizes[2] - methodIdxSize;
     const methodOwner = (row) => {
-      for (let i = 0; i < rows[2]; i++) {
-        const p = starts[2] + i * sizes[2];
-        const first = index(p + sizes[2] - indexSize(6), indexSize(6));
-        const next = i + 1 < rows[2]
-          ? index(p + sizes[2] * 2 - indexSize(6), indexSize(6)) : rows[6] + 1;
-        if (row >= first && row < next) return str(p + 4);
+      let lo = 0, hi = rows[2] - 1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        const p = starts[2] + mid * sizes[2];
+        const first = index(p + methodIdxOffset, methodIdxSize);
+        const next = mid + 1 < rows[2] ? index(p + sizes[2] + methodIdxOffset, methodIdxSize) : rows[6] + 1;
+        if (row < first) hi = mid - 1;
+        else if (row >= next) lo = mid + 1;
+        else return str(p + 4);
       }
       return null;
     };

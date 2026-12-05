@@ -39,7 +39,7 @@ class DiscordPresence {
     if (!/^\d{17,20}$/.test(applicationId)) throw new Error('Invalid Discord Application ID');
     Object.assign(this, { applicationId, connect, pid, retryMs, minUpdateMs, handshakeMs, heartbeatMs, now, onStatus });
     this.active = false; this.ready = false; this.socket = null;
-    this.desired = null; this.sent = undefined; this.lastSentAt = 0;
+    this.desired = null; this.desiredJson = 'null'; this.sent = undefined; this.lastSentAt = 0;
     this.status = 'Disabled';
   }
   setStatus(status) { this.status = status; this.onStatus(status); }
@@ -110,15 +110,17 @@ class DiscordPresence {
   }
   setPlayer(player, shareName = false, immediate = false) {
     const next = activityForPlayer(player, shareName);
-    if (JSON.stringify(next) === JSON.stringify(this.desired)) { this.flush(); return; }
+    const nextJson = JSON.stringify(next);
+    if (nextJson === this.desiredJson) { this.flush(); return; }
     this.desired = next;
+    this.desiredJson = nextJson;
     // Null clears and privacy changes bypass normal rate limiting.
     this.flush(immediate || !next);
   }
   flush(immediate = false) {
     clearTimeout(this.updateTimer);
     if (!this.active || !this.ready || !this.socket || this.socket.destroyed) return;
-    const serialized = JSON.stringify(this.desired);
+    const serialized = this.desiredJson ?? JSON.stringify(this.desired);
     const elapsed = this.now() - this.lastSentAt;
     if (serialized === this.sent && (!this.desired || elapsed < this.heartbeatMs)) return;
     const wait = this.minUpdateMs - elapsed;
@@ -156,7 +158,7 @@ class DiscordPresence {
         const timer = setTimeout(() => socket.destroy(), 250); timer.unref?.();
       } else socket.destroy();
     }
-    this.ready = false; this.desired = null; this.sent = undefined; this.pendingNonce = null;
+    this.ready = false; this.desired = null; this.desiredJson = 'null'; this.sent = undefined; this.pendingNonce = null;
     this.setStatus('Disabled');
   }
 }

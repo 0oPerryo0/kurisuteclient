@@ -7,6 +7,9 @@ class PlayerApiFrameDiagnostic {
     this.getFrames = getFrames;
     this.onStopped = onStopped;
     this.captureId = randomUUID();
+    this.installScript = playerApiFrameScript(this.captureId);
+    this.pollReportScript = this.reportScript(false);
+    this.stopReportScript = this.reportScript(true);
     this.active = false;
     this.frames = new Map();
     this.installations = new Set();
@@ -26,7 +29,7 @@ class PlayerApiFrameDiagnostic {
     if (!this.active || !frame || !isGameFrameUrl(frame.url)) return;
     const key = frame.processId + ':' + frame.routingId;
     try {
-      const installation = frame.executeJavaScript(playerApiFrameScript(this.captureId));
+      const installation = frame.executeJavaScript(this.installScript);
       this.installations.add(installation);
       let result;
       try { result = await installation; } finally { this.installations.delete(installation); }
@@ -53,7 +56,7 @@ class PlayerApiFrameDiagnostic {
   }
   reportScript(stop = false) {
     return `(${stop ? 'async ' : ''}() => { const watch = window.__cristePlayerApiCapture;
-      if (!watch || watch.captureId !== ${JSON.stringify(this.captureId)}) return null;
+      if (!watch || watch.captureId !== ${JSON.stringify(this.captureId)}${stop ? '' : ' || !watch.active()'}) return null;
       ${stop ? 'await Promise.race([watch.whenIdle?.(), new Promise(resolve => setTimeout(resolve, 500))]); watch.stop();' : ''}
       return watch.takeReport(); })()`;
   }
@@ -63,9 +66,16 @@ class PlayerApiFrameDiagnostic {
       for (const frame of this.getFrames()) {
         if (!this.active) break;
         if (!isGameFrameUrl(frame.url)) continue;
-        await this.installFrame(frame);
-        try { this.collect(await frame.executeJavaScript(this.reportScript())); }
-        catch { this.counts.frameReadFailures++; }
+        try {
+          let report = await frame.executeJavaScript(this.pollReportScript);
+          if (report === null) {
+            if (!this.active) break;
+            await this.installFrame(frame);
+            if (!this.active) break;
+            report = await frame.executeJavaScript(this.pollReportScript);
+          }
+          this.collect(report);
+        } catch { this.counts.frameReadFailures++; }
       }
     })();
     try { await this.scanTask; } finally { this.scanTask = null; }
@@ -83,7 +93,7 @@ class PlayerApiFrameDiagnostic {
       try { frames = this.getFrames(); } catch { this.counts.frameReadFailures++; }
       for (const frame of frames) {
         if (!isGameFrameUrl(frame.url)) continue;
-        try { this.collect(await frame.executeJavaScript(this.reportScript(true))); }
+        try { this.collect(await frame.executeJavaScript(this.stopReportScript)); }
         catch { this.counts.frameReadFailures++; }
       }
     })();
