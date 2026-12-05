@@ -31,7 +31,7 @@ function bundleKind(url, catalog = null) {
 function patchesBundle(language, url, catalog = null) {
   const kind = bundleKind(url, catalog), choice = LANGUAGES[language];
   if (!choice || language === ORIGINAL_LANGUAGE) return false;
-  return kind === 'scene' || (kind === 'font' && language === 'zh') || (kind === 'table' && !!choice.traditional);
+  return kind === 'scene' || kind === 'table' || (kind === 'font' && language === 'zh');
 }
 
 // Another bundle from the same source, or null when a hashed source has no known file for it.
@@ -263,68 +263,77 @@ function pickCoverage(fonts, sample) {
   return best;
 }
 
-// Converts non-story Language rows to Taiwan Traditional. The original text is kept in the
-// otherwise unused IsCommon field so prefabs' built-in Simplified text still finds its row.
-function convertLanguageTable(bytes, storyIds, makeConverter) {
+// Fills missing CN entries from JP so keys with blank Chinese text show Japanese instead of raw IDs.
+// When makeConverter is supplied (Traditional Chinese), converts non-story CN rows and keeps the
+// original Simplified text in IsCommon so prefabs' built-in text still finds its row.
+function convertLanguageTable(bytes, storyIds, makeConverter = null) {
   const table = readTable(bytes);
   const fields = table.rows[2] || [];
-  const id = fields.indexOf('ID'), cn = fields.indexOf('CN'), common = fields.indexOf('IsCommon');
+  const id = fields.indexOf('ID'), cn = fields.indexOf('CN'), jp = fields.indexOf('JP'), common = fields.indexOf('IsCommon');
   if (id < 0 || cn < 0 || common < 0) throw new Error('Unexpected Language table layout');
+  let converted = 0, fallback = 0;
   const rows = [];
   const sampleParts = [];
   for (let i = 4; i < table.rows.length; i++) {
     const row = table.rows[i];
-    if (!storyIds.has(row[id])) {
+    if (!row[cn]) {
+      if (jp >= 0 && row[jp]) { row[cn] = row[jp]; fallback++; }
+      continue;
+    }
+    if (makeConverter && !storyIds?.has(row[id])) {
       rows.push(row);
       sampleParts.push(row[cn]);
     }
   }
-  const sample = sampleParts.join('');
-  const convert = makeConverter(sample);
-  const cache = new Map();
-  if (convert._batch && rows.length > 32 && sample.indexOf('\x00') < 0) {
-    const unique = [];
+  if (makeConverter && rows.length) {
+    const sample = sampleParts.join('');
+    const convert = makeConverter(sample);
+    const cache = new Map();
+    if (convert._batch && rows.length > 32 && sample.indexOf('\x00') < 0) {
+      const unique = [];
+      for (let i = 0; i < rows.length; i++) {
+        const source = rows[i][cn];
+        if (!cache.has(source)) { cache.set(source, source); unique.push(source); }
+      }
+      const results = convert(unique.join('\x00')).split('\x00');
+      if (results.length === unique.length) {
+        for (let i = 0; i < unique.length; i++) cache.set(unique[i], results[i]);
+      } else {
+        cache.clear();
+      }
+    }
     for (let i = 0; i < rows.length; i++) {
-      const source = rows[i][cn];
-      if (!cache.has(source)) { cache.set(source, source); unique.push(source); }
-    }
-    const results = convert(unique.join('\x00')).split('\x00');
-    if (results.length === unique.length) {
-      for (let i = 0; i < unique.length; i++) cache.set(unique[i], results[i]);
-    } else {
-      cache.clear();
+      const row = rows[i];
+      const source = row[cn];
+      let text = cache.get(source);
+      if (text === undefined) {
+        text = convert(source);
+        cache.set(source, text);
+      }
+      if (text === source) continue;
+      if (!row[common]) row[common] = source;
+      row[cn] = text;
+      converted++;
     }
   }
-  let converted = 0;
-  for (let i = 0; i < rows.length; i++) {
-    const row = rows[i];
-    const source = row[cn];
-    let text = cache.get(source);
-    if (text === undefined) {
-      text = convert(source);
-      cache.set(source, text);
-    }
-    if (text === source) continue;
-    if (!row[common]) row[common] = source;
-    row[cn] = text;
-    converted++;
-  }
-  return { bytes: writeTable(table), converted };
+  return { bytes: writeTable(table), converted, fallback };
 }
 
-function patchTableBundle(bytes, makeConverter) {
+function patchTableBundle(bytes, makeConverter = null) {
   const bundle = readBundle(bytes);
-  let converted = -1;
+  let converted = -1, fallback = 0;
   for (const node of bundle.nodes) {
     let assets;
     try { assets = readTextAssets(node.bytes); } catch { continue; }
     if (!assets.has('Language')) continue;
-    const result = convertLanguageTable(assets.get('Language'), storyTextIds(assets), makeConverter);
+    const storyIds = makeConverter ? storyTextIds(assets) : null;
+    const result = convertLanguageTable(assets.get('Language'), storyIds, makeConverter);
     node.bytes = replaceTextAssets(node.bytes, new Map([['Language', result.bytes]])).bytes;
     converted = result.converted;
+    fallback = result.fallback;
   }
   if (converted < 0) throw new Error('Language table not found in this game build');
-  return { bytes: writeBundle(bundle), converted };
+  return { bytes: writeBundle(bundle), converted, fallback };
 }
 
 module.exports = {

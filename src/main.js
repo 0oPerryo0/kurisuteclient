@@ -699,7 +699,7 @@ function createWindow() {
 
 let taiwanConverters;
 let gameFonts = null;
-const PATCH_CACHE_VERSION = 1;
+const PATCH_CACHE_VERSION = 2;
 const patchedBundles = new Map();
 const patchedBundleWrites = new Set();
 let patchedBundleGeneration = 0;
@@ -837,10 +837,11 @@ async function serveBundle(request) {
   if (!patchesBundle(language, url, bundleCatalog)) return new Response(response.body, { headers });
   const generation = patchedBundleGeneration;
   const kind = bundleKind(url, bundleCatalog);
+  const needsFonts = kind === 'table' && !!LANGUAGES[language]?.traditional;
   const validator = response.headers.get('etag') || response.headers.get('last-modified') || '';
-  const fontInfo = kind === 'table' ? await fontBundleBeside(url) : null;
-  if (validator && (kind !== 'table' || fontInfo.key)) {
-    const key = patchedCacheKey(language, kind, url, validator, kind === 'table' ? fontInfo.key : '');
+  const fontInfo = needsFonts ? await fontBundleBeside(url) : null;
+  if (validator && (!needsFonts || fontInfo.key)) {
+    const key = patchedCacheKey(language, kind, url, validator, needsFonts ? fontInfo.key : '');
     const cached = await readPatchedBundle(key);
     if (cached) {
       response.body?.cancel?.().catch(() => {});
@@ -850,8 +851,8 @@ async function serveBundle(request) {
   }
   const original = Buffer.from(await response.arrayBuffer());
   const effectiveValidator = validator || ('sha256:' + crypto.createHash('sha256').update(original).digest('hex'));
-  const cacheKey = (kind !== 'table' || fontInfo.key)
-    ? patchedCacheKey(language, kind, url, effectiveValidator, kind === 'table' ? fontInfo.key : '') : null;
+  const cacheKey = (!needsFonts || fontInfo.key)
+    ? patchedCacheKey(language, kind, url, effectiveValidator, needsFonts ? fontInfo.key : '') : null;
   if (!validator && cacheKey) {
     const cached = await readPatchedBundle(cacheKey);
     if (cached) {
@@ -866,9 +867,11 @@ async function serveBundle(request) {
       patched = patchFontBundle(original);
     } else if (kind === 'scene') {
       patched = patchSceneBundle(original, language).bytes;
-    } else {
+    } else if (needsFonts) {
       const fonts = await fontInfo.load();
       patched = patchTableBundle(original, (sample) => traditionalConverter(taiwanText(), pickCoverage(fonts, sample))).bytes;
+    } else {
+      patched = patchTableBundle(original).bytes;
     }
     if (cacheKey) writePatchedBundle(cacheKey, patched, generation);
     return new Response(patched, { headers: { ...headers, 'content-length': String(patched.length) } });

@@ -285,6 +285,93 @@ test('serveBundle caches patched bundles in memory and on disk and invalidates o
   assert.equal(fetches, 5);
 });
 
+test('serveBundle patches table.bundle with JP fallback in zh mode without fetching font.bundle', async (t) => {
+  const { readTextAssets } = require('../src/unity-bundle');
+  const userDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'criste-zh-table-'));
+  t.after(() => fs.promises.rm(userDir, { recursive: true, force: true }));
+  const mainPath = path.join(__dirname, '..', 'src', 'main.js');
+  const localRequire = createRequire(mainPath);
+
+  const langTable = writeTable({
+    count: 6, columns: 6,
+    rows: [
+      ['索引', '', '中文', '', '', '是否重复'],
+      ['', '', '', '日语', '', ''],
+      ['ID', '', 'CN', 'JP', 'EN', 'IsCommon'],
+      ['string', '', 'string', 'string', '', 'string'],
+      ['Skill_10203111_Name', '腐食', '', '腐食', '', ''],
+      ['Skill_10261111_Name', '', '猛爪击', '猛爪撃', '', ''],
+    ],
+  });
+  // Minimal Format-22 serialized TextAsset container holding Language
+  const pad = (n) => Buffer.alloc((4 - (n % 4)) % 4);
+  const nameBytes = Buffer.from('Language', 'utf8');
+  const head = Buffer.alloc(4); head.writeInt32LE(nameBytes.length, 0);
+  const lenBuf = Buffer.alloc(4); lenBuf.writeInt32LE(langTable.length, 0);
+  const body = Buffer.concat([head, nameBytes, pad(nameBytes.length), lenBuf, langTable, pad(langTable.length)]);
+  const type = Buffer.alloc(23); type.writeInt32LE(49, 0); type.writeInt16LE(-1, 5);
+  const counts = Buffer.alloc(9); counts.writeInt32LE(20, 0); counts.writeInt32LE(1, 5);
+  const objCount = Buffer.alloc(4); objCount.writeInt32LE(1, 0);
+  let meta = Buffer.concat([Buffer.from('2022.3.34f1c1\0', 'latin1'), counts, type, objCount]);
+  meta = Buffer.concat([meta, pad(48 + meta.length)]);
+  const entry = Buffer.alloc(24); entry.writeBigInt64LE(1n, 0); entry.writeBigInt64LE(0n, 8); entry.writeUInt32LE(body.length, 16);
+  const metadata = Buffer.concat([meta, entry, Buffer.alloc(13)]);
+  const dataOffset = Math.ceil((48 + metadata.length) / 16) * 16;
+  const serializedFile = Buffer.concat([
+    (() => {
+      const h = Buffer.alloc(48);
+      h.writeUInt32BE(22, 8); h.writeUInt32BE(metadata.length, 20);
+      h.writeBigInt64BE(BigInt(dataOffset + body.length), 24); h.writeBigInt64BE(BigInt(dataOffset), 32);
+      return h;
+    })(),
+    metadata, Buffer.alloc(dataOffset - 48 - metadata.length), body,
+  ]);
+  const tableBundle = writeBundle({
+    prefix: Buffer.alloc(0),
+    header: Buffer.concat([Buffer.from('UnityFS\0', 'latin1'), Buffer.from([0, 0, 0, 8]), Buffer.from('5.x.x\0' + '2022.3.34f1c1\0', 'latin1')]),
+    version: 8, flags: 0x240, hash: Buffer.alloc(16, 2),
+    nodes: [{ name: 'CAB-tables', flags: 4, bytes: serializedFile }],
+  });
+
+  const requestedUrls = [];
+  const tableUrl = 'https://crystal-test1.oss-cn-beijing.aliyuncs.com/resouce-dev-aws/defaultpackage_assets_localresources_table.bundle';
+  const mockAssetCache = {
+    async fetch(u) {
+      requestedUrls.push(u);
+      return new Response(tableBundle, { headers: { etag: '"t1"', 'content-type': 'application/octet-stream' } });
+    },
+    async clear() {},
+  };
+  const electron = {
+    app: { commandLine: { appendSwitch() {} }, whenReady: () => ({ then() {} }), on() {},
+      getPath: () => userDir, getVersion: () => '0.0.10' },
+    net: { async fetch() { return { ok: false, status: 404 }; } },
+    shell: { showItemInFolder() {}, async openPath() { return ''; }, async openExternal() {} },
+    Menu: { buildFromTemplate() { return { popup() {} }; } },
+    protocol: { registerSchemesAsPrivileged() {} },
+    dialog: { async showMessageBox() { return { response: 1 }; } },
+  };
+  const context = vm.createContext({
+    __dirname: path.dirname(mainPath), console, setTimeout, clearTimeout, setInterval, clearInterval,
+    process: { env: {} }, Buffer, Response, Request, URL, module: { exports: {} },
+    require(id) {
+      if (id === 'electron') return electron;
+      if (id === 'opencc-js') throw new Error('zh mode must not load opencc-js');
+      return localRequire(id);
+    },
+  });
+  vm.runInContext(fs.readFileSync(mainPath, 'utf8') + `
+    globalThis.harness = { setup(cache) { settings = { ...defaults, gameLanguage: 'zh' }; assetCache = cache; }, serve: serveBundle };
+  `, context, { filename: mainPath });
+
+  context.harness.setup(mockAssetCache);
+  const out = Buffer.from(await (await context.harness.serve(new Request(patchUrl(tableUrl)))).arrayBuffer());
+  assert.deepEqual(requestedUrls, [tableUrl], 'zh table patch never fetches font.bundle');
+  const rows = readTable(readTextAssets(readBundle(out).nodes[0].bytes).get('Language')).rows;
+  assert.equal(rows[4][2], '腐食', 'missing CN filled from JP');
+  assert.equal(rows[5][2], '猛爪击', 'existing CN kept in Simplified');
+});
+
 test('createWindow uses BaseWindow without a shell renderer and resolves frames once per load event', (t) => {
   const { EventEmitter } = require('node:events');
   const mainPath = path.join(__dirname, '..', 'src', 'main.js');
