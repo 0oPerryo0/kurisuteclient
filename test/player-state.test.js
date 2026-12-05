@@ -3,7 +3,6 @@ const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const { playerStateFrameScript } = require('../src/player-state-frame');
 const { PlayerStateMonitor } = require('../src/player-state-monitor');
-const { playerApiFrameScript } = require('../src/player-api-frame-script');
 const { scalar, message, initialPlayerReply } = require('./fixtures/player-protobuf.cjs');
 
 const flush = async () => { for (let i = 0; i < 6; i++) await new Promise(setImmediate); };
@@ -26,7 +25,7 @@ function fixture(t, shareName = false) {
   const context = vm.createContext({ window, location: { href: responseUrl }, URL,
     TextEncoder, TextDecoder, Uint8Array, Blob, DecompressionStream, atob, setTimeout, clearTimeout });
   vm.runInContext(playerStateFrameScript('live', shareName), context);
-  t.after(() => { window.__cristePresencePlayerReader?.stop(); window.__cristePlayerApiCapture?.stop(); });
+  t.after(() => { window.__cristePresencePlayerReader?.stop(); });
   return { window, context, nativeFetch, Xhr, calls: () => calls,
     setBody(value) { body = value; }, setUrl(value) { responseUrl = value; } };
 }
@@ -67,20 +66,6 @@ test('XHR energy updates are merged but unrelated replies never supply player fi
   assert.equal(f.window.__cristePresencePlayerReader.snapshot().player.stamina, 10);
   assert.equal(f.window.__cristePresencePlayerReader.snapshot().player.lastKnown, true);
   f.setBody(Buffer.concat([scalar(1, 11), message(11, Buffer.from('PRIVATE_TOKEN'))]));
-  await f.window.fetch('/game/'); await flush();
-  assert.equal(f.window.__cristePresencePlayerReader.snapshot().player, null);
-});
-
-test('live nickname never leaks into a simultaneous API diagnostic', async (t) => {
-  const f = fixture(t, true);
-  vm.runInContext(playerApiFrameScript('diagnostic'), f.context);
-  await f.window.fetch('/game/'); await flush();
-  assert.equal(f.window.__cristePresencePlayerReader.snapshot().player.nickname, 'PRIVATE_NAME');
-  const report = f.window.__cristePlayerApiCapture.takeReport();
-  assert.equal(report.responses[0].candidates.find((field) => field.category === 'level').sample, 42);
-  assert.equal(JSON.stringify(report).includes('PRIVATE_'), false);
-  f.window.__cristePresencePlayerReader.stop();
-  f.window.__cristePlayerApiCapture.stop();
   await f.window.fetch('/game/'); await flush();
   assert.equal(f.window.__cristePresencePlayerReader.snapshot().player, null);
 });

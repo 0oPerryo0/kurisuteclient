@@ -5,14 +5,13 @@ const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
 const { createRequire } = require('node:module');
-const { EventEmitter } = require('node:events');
 
 const { lz4Block, readBundle, writeBundle, fontCoverage } = require('../src/unity-bundle');
 const { readTable, writeTable, storyTextIds, traditionalConverter, convertLanguageTable, patchUrl } = require('../src/game-language');
 const { GameAssetCache } = require('../src/game-asset-cache');
 const { PlayerStateMonitor } = require('../src/player-state-monitor');
 const { attachPlayerWindowTitle } = require('../src/player-window-title');
-const { inspectAsset, inspectDecodedAsset, decodedBytes } = require('../src/asset-analysis');
+const { gameClockScript } = require('../src/game-clock');
 const { initialPlayerReply } = require('./fixtures/player-protobuf.cjs');
 
 test('lz4Block handles RLE (offset=1), overlapping doubling, non-overlapping copies, and corrupt inputs', () => {
@@ -133,10 +132,10 @@ test('storyTextIds skips non-story tables and drops IDs from corrupt story table
   assert.deepEqual([...ids], ['A', 'B', 'C', 'D', 'E', 'F']);
 });
 
-test('attachPlayerWindowTitle avoids redundant setTitle calls when formatted title is unchanged', () => {
+test('attachPlayerWindowTitle avoids redundant setTitle calls and supports BaseWindow without webContents', () => {
   let setCalls = 0;
   const win = {
-    webContents: new EventEmitter(), destroyed: false, title: '',
+    destroyed: false, title: '',
     isDestroyed() { return this.destroyed; },
     setTitle(t) { setCalls++; this.title = t; },
   };
@@ -175,18 +174,19 @@ test('PlayerStateMonitor probes with tiny script in steady state without re-inje
   assert.ok(steadyLengths.every((n) => n < 300), 'steady-state probes stay tiny instead of re-sending 30KB observer');
 });
 
-test('inspectAsset and inspectDecodedAsset match case-insensitively with exact offsets', async () => {
-  const raw = Buffer.from('prefix_SetTimeScale_mid_GLOBAL-METADATA_end_UnityEngine.Time');
-  const direct = await inspectAsset(raw, 'game.data');
-  const decoded = await decodedBytes(raw, 'game.data');
-  const reused = inspectDecodedAsset(decoded, raw);
-  assert.deepEqual(reused, direct);
-  assert.deepEqual(direct.hits.map((h) => [h.term, h.offset]), [
-    ['timescale', raw.indexOf('TimeScale')],
-    ['settimescale', raw.indexOf('SetTimeScale')],
-    ['global-metadata', raw.indexOf('GLOBAL-METADATA')],
-    ['unityengine.time', raw.indexOf('UnityEngine.Time')],
-  ]);
+test('gameClockScript updates an already-installed clock speed in a single execution without jumping', () => {
+  let real = 1000;
+  class Performance { now() { return real; } }
+  const win = {};
+  const ctx = { window: win, location: { origin: 'https://games.mofushippo.com' },
+    performance: new Performance(), Performance };
+  vm.runInNewContext(gameClockScript(2), ctx);
+  real = 1100;
+  assert.equal(ctx.performance.now(), 1200);
+  vm.runInNewContext(gameClockScript(5), ctx);
+  assert.equal(win.__cristeClock.speed(), 5);
+  real = 1200;
+  assert.equal(ctx.performance.now(), 1700);
 });
 
 test('serveBundle caches patched bundles in memory and on disk and invalidates on etag change or clearGameCache', async (t) => {
@@ -284,3 +284,97 @@ test('serveBundle caches patched bundles in memory and on disk and invalidates o
   assert.equal(bodyReads, 3);
   assert.equal(fetches, 5);
 });
+
+test('createWindow uses BaseWindow without a shell renderer and resolves frames once per load event', (t) => {
+  const { EventEmitter } = require('node:events');
+  const mainPath = path.join(__dirname, '..', 'src', 'main.js');
+  const localRequire = createRequire(mainPath);
+  const created = { base: [], browser: [], views: [], loaded: [], fromIdCalls: 0, executed: [] };
+  const timers = [];
+  const trackedTimeout = (fn, ms) => { const id = setTimeout(fn, ms); timers.push(id); return id; };
+  t.after(() => timers.forEach(clearTimeout));
+
+  class MockBaseWindow extends EventEmitter {
+    constructor(options) {
+      super();
+      this.options = options;
+      this.shown = false;
+      this.title = options.title || '';
+      this.alwaysOnTop = false;
+      this.minSize = null;
+      this.children = [];
+      this.contentView = { addChildView: (view) => this.children.push(view) };
+      created.base.push(this);
+    }
+    isDestroyed() { return false; }
+    isMinimized() { return false; }
+    isMaximized() { return false; }
+    isFullScreen() { return false; }
+    getSize() { return [1116, 859]; }
+    getContentSize() { return [1100, 820]; }
+    setMinimumSize(w, h) { this.minSize = [w, h]; }
+    setAlwaysOnTop(v) { this.alwaysOnTop = v; }
+    setTitle(t) { this.title = t; }
+    show() { this.shown = true; this.emit('show'); }
+  }
+  class MockBrowserWindow {
+    constructor() { created.browser.push(this); }
+    static getAllWindows() { return []; }
+  }
+  class MockWebContentsView {
+    constructor(options) {
+      this.options = options;
+      this.bounds = { x: 0, y: 0, width: 0, height: 0 };
+      const wc = new EventEmitter();
+      wc.isDestroyed = () => false;
+      wc.setWindowOpenHandler = () => {};
+      wc.setAudioMuted = (v) => { this.muted = v; };
+      wc.setZoomFactor = (v) => { this.zoom = v; };
+      wc.getURL = () => 'https://games.dmm.co.jp/detail/charsapple_x_879635';
+      wc.loadURL = async (url) => { created.loaded.push(url); };
+      this.webContents = wc;
+      created.views.push(this);
+    }
+    setBounds(b) { this.bounds = { ...b }; }
+    getBounds() { return this.bounds; }
+  }
+  const fakeFrame = {
+    url: 'https://games.mofushippo.com/CryWebAws/',
+    executeJavaScript: async (src) => { created.executed.push(src); },
+  };
+  const electron = {
+    app: { commandLine: { appendSwitch() {} }, whenReady: () => ({ then() {} }), on() {},
+      getPath: () => os.tmpdir(), getVersion: () => '0.0.10' },
+    BaseWindow: MockBaseWindow,
+    BrowserWindow: MockBrowserWindow,
+    WebContentsView: MockWebContentsView,
+    webFrameMain: { fromId() { created.fromIdCalls++; return fakeFrame; } },
+    net: { async fetch() { return { ok: false, status: 404 }; } },
+    shell: { showItemInFolder() {}, async openPath() { return ''; }, async openExternal() {} },
+    Menu: { buildFromTemplate() { return { popup() {} }; } },
+    protocol: { registerSchemesAsPrivileged() {} },
+    dialog: { async showMessageBox() { return { response: 1 }; } },
+  };
+  const context = vm.createContext({
+    __dirname: path.dirname(mainPath), console, setTimeout: trackedTimeout, clearTimeout, setInterval, clearInterval,
+    process: { env: {} }, Buffer, Response, Request, URL, module: { exports: {} },
+    require(id) { return id === 'electron' ? electron : localRequire(id); },
+  });
+  vm.runInContext(fs.readFileSync(mainPath, 'utf8') + `
+    globalThis.startWindow = () => { settings = { ...defaults, fps: 60, speed: 2 }; createWindow(); };
+  `, context, { filename: mainPath });
+
+  context.startWindow();
+  assert.equal(created.base.length, 1, 'uses BaseWindow instead of BrowserWindow');
+  assert.equal(created.browser.length, 0, 'never spawns a hidden shell BrowserWindow renderer');
+  assert.equal(created.base[0].shown, true, 'shows window immediately without waiting for index.html');
+  assert.equal(created.base[0].children.length, 1);
+  assert.deepEqual(created.views[0].bounds, { x: 0, y: 0, width: 1100, height: 820 });
+  assert.deepEqual(created.base[0].minSize, [1136 + 16, 640 + 39]);
+  assert.equal(created.loaded[0], 'https://games.dmm.co.jp/detail/charsapple_x_879635');
+
+  created.views[0].webContents.emit('did-frame-finish-load', {}, false, 1, 2);
+  assert.equal(created.fromIdCalls, 1, 'webFrameMain.fromId looked up only once per did-frame-finish-load');
+  assert.equal(created.executed.length, 2, 'applies FPS cap and game clock in single IPC calls');
+});
+

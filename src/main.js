@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, WebContentsView, ipcMain, dialog, session, webFrameMain, protocol, net, shell } = require('electron');
+const { app, BaseWindow, BrowserWindow, Menu, WebContentsView, dialog, session, webFrameMain, protocol, net, shell } = require('electron');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -28,7 +28,6 @@ app.commandLine.appendSwitch('renderer-process-limit', '2');
 app.commandLine.appendSwitch('disable-features', 'SpareRendererForSitePerProcess,IsolateOrigins,site-per-process');
 const HOME = 'https://games.dmm.co.jp/detail/charsapple_x_879635';
 const APP_ICON = path.join(__dirname, 'icon.ico');
-const TOOLBAR_HEIGHT = 0;
 const GAME_WIDTH = 1136;
 const GAME_HEIGHT = 640;
 const FPS_OPTIONS = [0, 30, 60, 120, 144];
@@ -36,19 +35,15 @@ const ZOOM_OPTIONS = [0.75, 0.9, 1, 1.25, 1.5];
 const UPDATE_INTERVAL = 6 * 60 * 60 * 1000;
 const defaults = {
   pin: false, gameOnly: true, mute: false, zoom: 1, fps: 0, speed: 1, regionCookie: true,
-  bridgeEnabled: false, bridgeObject: 'GameManager', bridgeMethod: 'SetTimeScale',
   discordPresence: false,
   playerWindowTitle: true,
   gameLanguage: ORIGINAL_LANGUAGE,
   updateCheck: true,
   bounds: { width: 1100, height: 820 },
 };
-const OBJECT_NAME = /^[\w /-]{1,80}$/;
-const METHOD_NAME = /^[A-Za-z_]\w{0,79}$/;
 let settings;
 let window;
 let game;
-let bridgeWindow;
 let status = 'Loading…';
 let ambientTimer;
 let ambientBusy = false;
@@ -59,7 +54,6 @@ let catalogLoad = null;
 let catalogLoadedAt = 0;
 let assetDownloadController;
 let assetDownloadTask;
-let playerApiDiagnostic;
 let playerStateMonitor;
 let discordPresence;
 let playerTitle;
@@ -74,7 +68,7 @@ function recordProcessExit(processType, details) {
   if (details.reason === 'clean-exit') return;
   // Only native exit metadata, not URLs, page content, cookies or API payloads.
   const record = { time: new Date().toISOString(), processType,
-    reason: details.reason, exitCode: details.exitCode, playerApiCaptureActive: !!playerApiDiagnostic?.active };
+    reason: details.reason, exitCode: details.exitCode };
   console.error('Client process exit:', JSON.stringify(record));
   try {
     fs.mkdirSync(app.getPath('userData'), { recursive: true });
@@ -84,7 +78,7 @@ function recordProcessExit(processType, details) {
 
 function queueRegionCookieUpdate(action) {
   regionCookieTask = regionCookieTask.catch(() => {}).then(action);
-  regionCookieTask.catch((error) => { status = `Cookie update failed: ${error.message}`; publish(); });
+  regionCookieTask.catch((error) => { status = `Cookie update failed: ${error.message}`; });
   return regionCookieTask;
 }
 
@@ -101,10 +95,10 @@ async function checkForUpdates(manual = false) {
     update.release = await checkLatest(net.fetch, app.getVersion());
     showUpdateInTitle();
     update.message = update.release ? `Version ${update.release.version} is available` : `Up to date (${app.getVersion()})`;
-    if (update.release || manual) { status = update.release ? `${update.message}. Right-click → Updates to download it.` : update.message; publish(); }
+    if (update.release || manual) status = update.release ? `${update.message}. Right-click → Updates to download it.` : update.message;
   } catch (error) {
     update.message = `Update check failed: ${error.message}`;
-    if (manual) { status = update.message; publish(); }
+    if (manual) status = update.message;
   } finally { update.checking = false; }
 }
 function scheduleUpdateChecks() {
@@ -126,12 +120,12 @@ async function downloadUpdate() {
     const file = await downloadAsset(net.fetch, release.asset, directory, (progress) => {
       const percent = Math.floor(progress * 100);
       if (percent !== update.progress) { update.progress = percent; showUpdateInTitle(); }
-      if (percent >= shown + 5) { shown = percent; status = `Downloading ${release.version}… ${percent}%`; publish(); }
+      if (percent >= shown + 5) { shown = percent; status = `Downloading ${release.version}… ${percent}%`; }
     });
     update.downloaded = release.version;
     update.downloading = false;
     showUpdateInTitle();
-    status = `Downloaded ${path.basename(file)}`; publish();
+    status = `Downloaded ${path.basename(file)}`;
     const { response } = await dialog.showMessageBox(window, {
       type: 'info', title: 'Update downloaded', message: `CristeDesktop ${release.version} is ready.`,
       detail: `Saved to ${file}. Running it closes this version; your settings and DMM login are kept.`,
@@ -171,15 +165,10 @@ function readSettings() {
       // Hidden 99× must be activated explicitly again after restarting the app.
       speed: SPEED_OPTIONS.includes(saved.speed) ? saved.speed : 1,
       regionCookie: saved.regionCookie !== false,
-      bridgeEnabled: saved.bridgeEnabled === true,
       discordPresence: saved.discordPresence === true,
       playerWindowTitle: saved.playerWindowTitle !== false,
       gameLanguage: Object.hasOwn(LANGUAGES, saved.gameLanguage) ? saved.gameLanguage : ORIGINAL_LANGUAGE,
       updateCheck: saved.updateCheck !== false,
-      bridgeObject: typeof saved.bridgeObject === 'string' && OBJECT_NAME.test(saved.bridgeObject)
-        ? saved.bridgeObject : defaults.bridgeObject,
-      bridgeMethod: typeof saved.bridgeMethod === 'string' && METHOD_NAME.test(saved.bridgeMethod)
-        ? saved.bridgeMethod : defaults.bridgeMethod,
       bounds: {
         width: Math.max(640, Number(saved.bounds?.width) || 1100),
         height: Math.max(480, Number(saved.bounds?.height) || 820),
@@ -204,7 +193,7 @@ function updatePresence() {
     if (previous) await previous.stop();
     playerTitle?.setPlayer(null);
     if ((!settings.discordPresence && !settings.playerWindowTitle) || !window || window.isDestroyed()) return;
-    if (settings.discordPresence) discordPresence = new DiscordPresence({ onStatus: () => publish() });
+    if (settings.discordPresence) discordPresence = new DiscordPresence();
     const monitor = new PlayerStateMonitor(() => gameFrames(true), (player) => {
       if (playerStateMonitor !== monitor) return;
       playerTitle?.setPlayer(settings.playerWindowTitle ? player : null);
@@ -219,7 +208,6 @@ function updatePresence() {
 }
 async function runCommand(command, value, menuEvent) {
   switch (command) {
-    case 'state': break;
     case 'home': playerStateMonitor?.reset(); await game.webContents.loadURL(HOME); break;
     case 'reload': playerStateMonitor?.reset(); game.webContents.reload(); break;
     case 'pin': settings.pin = !settings.pin; window.setAlwaysOnTop(settings.pin); break;
@@ -268,28 +256,6 @@ async function runCommand(command, value, menuEvent) {
       applySpeed();
       status = settings.speed === 1 ? 'Game clock at 1×' : `Game clock at ${settings.speed}×. Reload the game if it already started.`;
       break;
-    case 'bridge': openBridgeWindow(); break;
-    case 'bridgeSettings': {
-      if (!value || typeof value !== 'object' || typeof value.enabled !== 'boolean' ||
-          typeof value.object !== 'string' || !OBJECT_NAME.test(value.object) ||
-          typeof value.method !== 'string' || !METHOD_NAME.test(value.method)) throw new Error('Invalid Unity target');
-      if (settings.bridgeEnabled && (!value.enabled || value.object !== settings.bridgeObject ||
-          value.method !== settings.bridgeMethod)) await sendUnitySpeed(1).catch(() => {});
-      settings.bridgeEnabled = value.enabled;
-      settings.bridgeObject = value.object;
-      settings.bridgeMethod = value.method;
-      if (settings.bridgeEnabled) status = await sendUnitySpeed(settings.speed);
-      else status = 'Unity bridge disabled';
-      break;
-    }
-    case 'tryUnityGuesses': return { ...state(), status: await tryUnityGuesses() };
-    case 'analyzeUnityBuild': return { ...state(), status: await analyzeUnityBuild() };
-    case 'inspectUnityRuntime': return { ...state(), status: await inspectUnityRuntime() };
-    case 'probeUnityPointers': return { ...state(), status: await probeUnityPointers() };
-    case 'storyDiagnostic': status = await inspectStoryUi(); break;
-    case 'storyRuntimeProbe': status = await inspectStoryRuntime(); break;
-    case 'startPlayerApiDiagnostic': status = await startPlayerApiDiagnostic(); break;
-    case 'savePlayerApiDiagnostic': status = await savePlayerApiDiagnostic(); break;
     case 'discordPresence': {
       if (!settings.discordPresence) {
         const { response } = await dialog.showMessageBox(window, {
@@ -373,26 +339,23 @@ async function runCommand(command, value, menuEvent) {
       if (!file.canceled && file.filePath) fs.writeFileSync(file.filePath, (await game.webContents.capturePage()).toPNG());
       break;
     }
-    case 'layoutReport': await saveLayoutReport(); break;
-    case 'timingReport': await saveTimingReport(); break;
     default: throw new Error('Unknown command');
   }
   save();
-  publish();
   return state();
 }
 function showClientMenu(params = {}) {
   const choose = (command, current, options, label) => options.map((value) => ({
     label: label(value), type: 'radio', checked: current === value,
-    click: (_item, _window, event) => runCommand(command, value, event).catch((error) => { status = error.message; publish(); }),
+    click: (_item, _window, event) => runCommand(command, value, event).catch((error) => { status = error.message; }),
   }));
   const edit = params.isEditable
     ? [{ role: 'undo' }, { role: 'redo' }, { type: 'separator' }, { role: 'cut' }, { role: 'copy' }, { role: 'paste' }, { role: 'selectAll' }, { type: 'separator' }]
     : params.selectionText ? [{ role: 'copy' }, { type: 'separator' }] : [];
   Menu.buildFromTemplate([
     ...edit,
-    { label: 'Home', click: () => runCommand('home').catch((error) => { status = error.message; publish(); }) },
-    { label: 'Reload', click: () => runCommand('reload').catch((error) => { status = error.message; publish(); }) },
+    { label: 'Home', click: () => runCommand('home').catch((error) => { status = error.message; }) },
+    { label: 'Reload', click: () => runCommand('reload').catch((error) => { status = error.message; }) },
     { label: 'Pin', type: 'checkbox', checked: settings.pin, click: () => runCommand('pin') },
     { label: 'Game only', type: 'checkbox', checked: settings.gameOnly, click: () => runCommand('gameOnly') },
     { label: 'Fullscreen', type: 'checkbox', checked: !!window?.isFullScreen(), click: () => runCommand('fullscreen') },
@@ -401,47 +364,44 @@ function showClientMenu(params = {}) {
       click: () => runCommand('regionCookie') },
     { label: 'Game language (experimental)', submenu: choose('gameLanguage', settings.gameLanguage, Object.keys(LANGUAGES),
       (key) => LANGUAGES[key].label) },
-    { label: 'Delete cookies…', click: () => runCommand('deleteCookies').catch((error) => { status = error.message; publish(); }) },
+    { label: 'Delete cookies…', click: () => runCommand('deleteCookies').catch((error) => { status = error.message; }) },
     { label: 'Zoom', submenu: choose('zoom', settings.zoom, ZOOM_OPTIONS, (value) => `${Math.round(value * 100)}%`) },
     { label: 'FPS', submenu: choose('fps', settings.fps, FPS_OPTIONS, (value) => value ? String(value) : 'Native') },
     { label: settings.speed === 99 ? 'Speed (99×)' : 'Speed',
       submenu: choose('speed', settings.speed === 99 ? 10 : settings.speed, SPEED_OPTIONS, (value) => `${value}×`) },
-    { label: 'Screenshot', click: () => runCommand('screenshot').catch((error) => { status = error.message; publish(); }) },
+    { label: 'Screenshot', click: () => runCommand('screenshot').catch((error) => { status = error.message; }) },
     { label: 'Show player info in window title (local)', type: 'checkbox', checked: settings.playerWindowTitle,
-      click: () => runCommand('playerWindowTitle').catch(() => { status = 'Could not configure player title'; publish(); }) },
+      click: () => runCommand('playerWindowTitle').catch(() => { status = 'Could not configure player title'; }) },
     { label: 'Discord Rich Presence (stable)', submenu: [
       { label: 'Enable', type: 'checkbox', checked: settings.discordPresence,
-        click: () => runCommand('discordPresence').catch(() => { status = 'Could not configure Discord presence'; publish(); }) },
+        click: () => runCommand('discordPresence').catch(() => { status = 'Could not configure Discord presence'; }) },
       { label: 'Status / player preview…', click: () => runCommand('discordPreview').catch(() => {}) },
       { label: discordPresence?.status || 'Disabled', enabled: false },
     ] },
     { label: update.release ? `Updates (${update.release.version} available)` : 'Updates', submenu: [
       { label: update.downloading ? 'Downloading…' : update.message, enabled: false },
       { label: 'Check now', enabled: !update.checking,
-        click: () => runCommand('checkUpdates').catch((error) => { status = error.message; publish(); }) },
+        click: () => runCommand('checkUpdates').catch((error) => { status = error.message; }) },
       ...(update.release ? [
         { label: update.release.asset ? `Download ${update.release.version}…` : `Get ${update.release.version} from GitHub…`,
-          enabled: !update.downloading, click: () => runCommand('downloadUpdate').catch((error) => { status = `Update download failed: ${error.message}`; publish(); }) },
+          enabled: !update.downloading, click: () => runCommand('downloadUpdate').catch((error) => { status = `Update download failed: ${error.message}`; }) },
         { label: 'Open release page', click: () => runCommand('openReleasePage').catch(() => {}) },
       ] : []),
       { label: 'Check automatically', type: 'checkbox', checked: settings.updateCheck, click: () => runCommand('updateCheck') },
     ] },
     { type: 'separator' },
     { label: 'Download game assets…', enabled: !assetDownloadController,
-      click: () => runCommand('downloadAssets').catch((error) => { status = error.message; publish(); }) },
+      click: () => runCommand('downloadAssets').catch((error) => { status = error.message; }) },
     { label: 'Cancel asset download', enabled: !!assetDownloadController,
-      click: () => runCommand('cancelAssetDownload').catch((error) => { status = error.message; publish(); }) },
-    { label: 'Clear game cache…', click: () => runCommand('clearGameCache').catch((error) => { status = error.message; publish(); }) },
+      click: () => runCommand('cancelAssetDownload').catch((error) => { status = error.message; }) },
+    { label: 'Clear game cache…', click: () => runCommand('clearGameCache').catch((error) => { status = error.message; }) },
     { type: 'separator' },
     { label: String(status || 'Loading…').slice(0, 140), enabled: false },
   ]).popup({ window });
 }
-function publish() {
-  if (window && !window.isDestroyed()) window.webContents.send('client:state', state());
-}
 function resizeGame() {
   const [width, height] = window.getContentSize();
-  game.setBounds({ x: 0, y: TOOLBAR_HEIGHT, width, height: Math.max(0, height - TOOLBAR_HEIGHT) });
+  game.setBounds({ x: 0, y: 0, width, height });
 }
 function wakeGameView() {
   if (!window || window.isDestroyed() || window.isMinimized() || !game || game.webContents.isDestroyed()) return;
@@ -458,25 +418,24 @@ function wakeGameViewSoon() {
   setTimeout(wakeGameView, 200);
 }
 function updateMinimumSize() {
-  // BrowserWindow minimums include Windows' non-client title bar and borders.
+  // BaseWindow minimums include Windows' non-client title bar and borders.
   const [outerWidth, outerHeight] = window.getSize();
   const [contentWidth, contentHeight] = window.getContentSize();
   window.setMinimumSize(
     Math.ceil(GAME_WIDTH * settings.zoom) + outerWidth - contentWidth,
-    Math.ceil(GAME_HEIGHT * settings.zoom) + TOOLBAR_HEIGHT + outerHeight - contentHeight,
+    Math.ceil(GAME_HEIGHT * settings.zoom) + outerHeight - contentHeight,
   );
 }
 function injectClock(frame) {
   if (!isGameFrameUrl(frame?.url)) return;
-  frame.executeJavaScript(gameClockScript(settings.speed))
-    .then(() => frame.executeJavaScript(`window.__cristeClock?.setSpeed(${settings.speed})`))
-    .catch(() => {});
+  frame.executeJavaScript(gameClockScript(settings.speed)).catch(() => {});
 }
 function applySpeed() {
   if (!game || game.webContents.isDestroyed()) return;
+  const script = gameClockScript(settings.speed);
   const visit = (frame) => {
     if (!frame) return;
-    injectClock(frame);
+    if (isGameFrameUrl(frame.url)) frame.executeJavaScript(script).catch(() => {});
     for (const child of frame.frames) visit(child);
   };
   visit(game.webContents.mainFrame);
@@ -492,11 +451,9 @@ function applyFps() {
   };
   visit(game.webContents.mainFrame);
 }
-function applyFpsToFrame(processId, routingId) {
-  if (!settings.fps) return;
-  const frame = webFrameMain.fromId(processId, routingId);
-  if (isGameFrameUrl(frame?.url))
-    frame.executeJavaScript(fpsScript(settings.fps)).catch(() => {});
+function applyFpsToFrame(frame) {
+  if (!settings.fps || !isGameFrameUrl(frame?.url)) return;
+  frame.executeJavaScript(fpsScript(settings.fps)).catch(() => {});
 }
 function gameFrames(includePopups = false) {
   const found = [];
@@ -515,149 +472,6 @@ function gameFrames(includePopups = false) {
   return found;
 }
 function gameFrame() { return gameFrames().at(-1); }
-async function sendUnitySpeed(speed, object = settings.bridgeObject, method = settings.bridgeMethod) {
-  const frame = gameFrame();
-  if (!frame) return 'Game frame not ready';
-  const result = await frame.executeJavaScript(`(() => {
-    if (typeof window.unityInstance?.SendMessage !== 'function') return 'Unity is still loading';
-    try {
-      window.unityInstance.SendMessage(${JSON.stringify(object)}, ${JSON.stringify(method)}, ${speed});
-      return 'Sent to Unity (method existence is not verifiable from JavaScript)';
-    } catch (error) { return 'Unity call failed: ' + String(error?.message || error).slice(0, 100); }
-  })()`);
-  return result;
-}
-async function tryUnityGuesses() {
-  const { guessScript, OBJECTS, METHODS } = require('./unity-guesses');
-  const frame = gameFrame();
-  if (!frame) throw new Error('Game frame has not loaded yet');
-  const restoreSpeed = settings.bridgeEnabled && settings.speed !== 1;
-  if (restoreSpeed) await sendUnitySpeed(1).catch(() => {});
-  const results = [];
-  try {
-    for (const object of OBJECTS) for (const method of METHODS) {
-      let rejected = false;
-      const onConsole = (_event, details) => {
-        const message = typeof details === 'string' ? details : details?.message || '';
-        if (/sendmessage|no receiver|object .*not found|method .*not found/i.test(message))
-          rejected = true;
-      };
-      game.webContents.on('console-message', onConsole);
-      try {
-        if (!await frame.executeJavaScript(guessScript(object, method)))
-          throw new Error('Unity is not ready');
-        await new Promise((resolve) => setTimeout(resolve, 120));
-      } catch (error) {
-        if (String(error.message).includes('Unity is not ready')) throw error;
-        rejected = true;
-      } finally { game.webContents.off('console-message', onConsole); }
-      results.push({ object, method, result: rejected ? 'rejected' : 'no detected error' });
-    }
-  } finally {
-    if (restoreSpeed && settings.bridgeEnabled) await sendUnitySpeed(settings.speed).catch(() => {});
-  }
-  const file = await dialog.showSaveDialog(bridgeWindow, {
-    defaultPath: 'criste-unity-guesses.json', filters: [{ name: 'JSON report', extensions: ['json'] }],
-  });
-  if (!file.canceled && file.filePath) fs.writeFileSync(file.filePath, JSON.stringify({
-    note: 'A call without a detected error is NOT proof that the method exists or changes gameplay.',
-    results,
-  }, null, 2));
-  const possible = results.filter((item) => item.result !== 'rejected');
-  return `${possible.length} of ${results.length} guesses had no detected error. This is not proof of a match.`;
-}
-async function analyzeUnityBuild() {
-  const { unityBuildResourceListScript } = require('./unity-build-analyzer');
-  const { inspectDecodedAsset, decodedBytes } = require('./asset-analysis');
-  const { extractMetadata, parseMetadata } = require('./il2cpp-metadata');
-  const frame = gameFrame();
-  if (!frame) throw new Error('Game frame has not loaded yet');
-  const urls = await frame.executeJavaScript(unityBuildResourceListScript());
-  const report = { engine: 'Unity WebGL', assetCount: urls.length, assets: [] };
-  for (const url of urls) {
-    const name = new URL(url).pathname.split('/').pop()?.slice(0, 100) || 'asset';
-    const item = { name };
-    report.assets.push(item);
-    try {
-      const response = await session.fromPartition('persist:criste').fetch(url, { credentials: 'include' });
-      if (!response.ok || !response.body) { item.error = `HTTP ${response.status}`; continue; }
-      const reader = response.body.getReader();
-      const chunks = [];
-      let size = 0;
-      const limit = 26 * 1024 * 1024;
-      while (size < limit) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        chunks.push(Buffer.from(value));
-        size += value.length;
-      }
-      if (size >= limit) {
-        await reader.cancel();
-        item.error = 'Compressed asset exceeds 26 MiB scan limit';
-        continue;
-      }
-      const asset = Buffer.concat(chunks, size);
-      const decoded = await decodedBytes(asset, name);
-      Object.assign(item, inspectDecodedAsset(decoded, asset));
-      if (/\.data(?:\.unityweb|\.gz|\.br)?$/i.test(name)) {
-        try {
-          if (decoded.truncated) throw new Error('Data archive exceeds decode limit');
-          report.metadata = parseMetadata(extractMetadata(decoded.bytes));
-        } catch (error) { report.metadataError = String(error.message).slice(0, 160); }
-      }
-    } catch { item.error = 'Asset fetch or decode failed'; }
-  }
-  const file = await dialog.showSaveDialog(bridgeWindow, {
-    defaultPath: 'criste-unity-build-report.json', filters: [{ name: 'JSON report', extensions: ['json'] }],
-  });
-  if (!file.canceled && file.filePath) fs.writeFileSync(file.filePath, JSON.stringify({
-    note: 'Decompressed asset matches and IL2CPP speed-related declarations only. No URLs, cookies or asset files.',
-    ...report,
-  }, null, 2));
-  const bridge = report.metadata?.bridge;
-  return bridge
-    ? `${bridge.type}.${bridge.method} is ${bridge.static ? 'static' : 'an instance method'}. ${bridge.note}`
-    : `Inspected ${report.assets.length} of ${report.assetCount} Unity assets. Review the saved report.`;
-}
-async function startPlayerApiDiagnostic() {
-  if (playerApiDiagnostic?.active) return 'Player API capture already running';
-  const { response } = await dialog.showMessageBox(window, {
-    type: 'question', title: 'Player API capture', message: 'Observe game responses for up to three minutes?',
-    detail: 'Observes game responses without debugger attachment. Extracts schema-mapped level/energy numeric samples and nickname presence only; nickname values, IDs, tokens and raw bodies are not saved. On save, also scans static protobuf declarations (up to 20 seconds per game frame). No Unity calls or memory writes. Use 1× speed. Start capture, reload, wait for the game home screen, open your profile, then save. Note your displayed level and current stamina for comparison. Starting a new capture discards the previous report.',
-    buttons: ['Cancel', 'Start capture'], defaultId: 0, cancelId: 0, noLink: true,
-  });
-  if (response !== 1) return 'Player API capture canceled';
-  if (playerApiDiagnostic?.active) return 'Player API capture already running';
-  const { PlayerApiFrameDiagnostic } = require('./player-api-frame-diagnostic');
-  const diagnostic = new PlayerApiFrameDiagnostic(() => gameFrames(true), () => {
-    status = 'Player API capture stopped. Save the report from the right-click menu.';
-    publish();
-  });
-  await diagnostic.start();
-  playerApiDiagnostic = diagnostic;
-  return diagnostic.frames.size
-    ? 'Player API observer installed in the game frame. Reload, open your profile, then stop and save.'
-    : 'Player API capture waiting for the game frame. Reload and wait for the game home screen before saving.';
-}
-async function savePlayerApiDiagnostic() {
-  if (!playerApiDiagnostic) throw new Error('Start a player API capture first');
-  const { playerProtocolSchemaScript } = require('./player-protocol-schema');
-  const diagnostic = playerApiDiagnostic;
-  const report = await diagnostic.stopAndReport();
-  const file = await dialog.showSaveDialog(window, {
-    defaultPath: 'criste-player-api-report.json', filters: [{ name: 'JSON report', extensions: ['json'] }],
-  });
-  if (file.canceled || !file.filePath) return 'Player API capture stopped. Report is still available to save.';
-  status = 'Reading static protobuf schemas from Unity memory… Allow up to 20 seconds per game frame.';
-  publish();
-  report.protocolSchemas = [];
-  for (const frame of gameFrames(true)) {
-    try { report.protocolSchemas.push(await frame.executeJavaScript(playerProtocolSchemaScript())); }
-    catch { report.protocolSchemas.push({ error: 'Game frame unavailable during schema inspection' }); }
-  }
-  fs.writeFileSync(file.filePath, JSON.stringify(report, null, 2));
-  return `Player API report saved: ${report.responses.length} bodies, ${report.counts.gameRequests} game requests, ${report.counts.webSocketFramesSeen} socket frames. Fields are unverified.`;
-}
 async function downloadGameAssets() {
   const { gameAssetListScript } = require('./game-asset-list');
   const frame = gameFrame();
@@ -671,7 +485,7 @@ async function downloadGameAssets() {
   if (assetDownloadController) return 'Asset download already running';
   const controller = new AbortController();
   assetDownloadController = controller;
-  let completed = 0, failed = 0, lastPublished = 0;
+  let completed = 0, failed = 0;
   try {
     const seen = new Set((await frame.executeJavaScript(gameAssetListScript())).filter(isGameAsset));
     const queue = [...seen];
@@ -705,94 +519,12 @@ async function downloadGameAssets() {
           completed++;
         } catch { if (!controller.signal.aborted) failed++; }
         status = `Assets: ${completed} fetched, ${failed} failed, ${queue.length - cursor} queued`;
-        const now = Date.now();
-        if (now - lastPublished >= 150) { lastPublished = now; publish(); }
       }
     };
     await Promise.all(Array.from({ length: 8 }, worker));
-    publish();
     await Promise.all([...assetCache.pending]);
     return `${controller.signal.aborted ? 'Download canceled' : 'Asset download finished'}: ${completed} fetched, ${failed} failed. Cache follows origin rules; discovery may be incomplete.`;
   } finally { assetDownloadController = null; }
-}
-async function inspectStoryRuntime() {
-  const { storyRuntimeProbeScript } = require('./story-runtime-probe');
-  const frame = gameFrame();
-  if (!frame) throw new Error('Open a story before running the runtime probe');
-  const file = await dialog.showSaveDialog(window, {
-    defaultPath: 'criste-story-runtime-report.json', filters: [{ name: 'JSON report', extensions: ['json'] }],
-  });
-  if (file.canceled || !file.filePath) return 'Story runtime probe canceled';
-  status = 'Read-only story runtime scan… This can take up to two minutes.';
-  publish();
-  const report = await frame.executeJavaScript(storyRuntimeProbeScript());
-  fs.writeFileSync(file.filePath, JSON.stringify(report, null, 2));
-  return report.error || 'Story runtime report saved. Candidate addresses are not verified objects.';
-}
-async function inspectStoryUi() {
-  const { storyDiagnosticScript } = require('./story-diagnostic');
-  const frame = gameFrame();
-  if (!frame) throw new Error('Open a story in the game before running this diagnostic');
-  const file = await dialog.showSaveDialog(window, {
-    defaultPath: 'criste-story-ui-report.json', filters: [{ name: 'JSON report', extensions: ['json'] }],
-  });
-  if (file.canceled || !file.filePath) return 'Story UI diagnostic canceled';
-  status = 'Scanning story UI names in memory… This may take a few seconds.';
-  publish();
-  const report = await frame.executeJavaScript(storyDiagnosticScript());
-  fs.writeFileSync(file.filePath, JSON.stringify({
-    note: 'Read-only story UI inspection. No Unity methods were called. No cookies, request headers, full URLs, screenshots or dialogue text are deliberately collected. Review candidate names before sharing.',
-    ...report,
-  }, null, 2));
-  return report.unityReady
-    ? 'Story UI report saved. Share the JSON report for inspection.'
-    : 'Report saved, but Unity was not ready. Open a story and try again.';
-}
-async function inspectUnityRuntime() {
-  const { unityRuntimeInspectorScript } = require('./unity-runtime');
-  const frame = gameFrame();
-  if (!frame) throw new Error('Game frame has not loaded yet');
-  const report = await frame.executeJavaScript(unityRuntimeInspectorScript());
-  const file = await dialog.showSaveDialog(bridgeWindow, {
-    defaultPath: 'criste-unity-runtime.json', filters: [{ name: 'JSON report', extensions: ['json'] }],
-  });
-  if (!file.canceled && file.filePath) fs.writeFileSync(file.filePath, JSON.stringify({
-    note: 'Loaded Unity object and export names only. No values, URLs, cookies or calls.',
-    ...report,
-  }, null, 2));
-  const leads = report.speedExports || [];
-  return leads.length
-    ? `Runtime exposes ${leads.length} named speed-related exports. Review the saved report.`
-    : `Scanned ${report.exportCount || 0} exports. No named time-scale export is visible to JavaScript.`;
-}
-async function probeUnityPointers() {
-  const { unityPointerProbeScript } = require('./unity-pointer-probe');
-  const frame = gameFrame();
-  if (!frame) throw new Error('Game frame has not loaded yet');
-  const report = await frame.executeJavaScript(unityPointerProbeScript());
-  const file = await dialog.showSaveDialog(bridgeWindow, {
-    defaultPath: 'criste-unity-pointers.json', filters: [{ name: 'JSON report', extensions: ['json'] }],
-  });
-  if (!file.canceled && file.filePath) fs.writeFileSync(file.filePath, JSON.stringify({
-    note: 'Heap string addresses and nearby pointer words only. No calls, URLs, cookies or asset bytes.',
-    ...report,
-  }, null, 2));
-  const refs = (report.strings || []).reduce((count, item) => count + (item.references?.length || 0), 0);
-  if (report.error) return report.error;
-  if (report.truncated) return 'Heap search stopped after 20 seconds. Review the partial report.';
-  return refs
-    ? `Found ${refs} pointers to speed-related strings. Review the saved report.`
-    : 'No pointers to SetTimeScale or time.scale were found in the Unity heap.';
-}
-function openBridgeWindow() {
-  if (bridgeWindow && !bridgeWindow.isDestroyed()) { bridgeWindow.focus(); return; }
-  bridgeWindow = new BrowserWindow({
-    parent: window, modal: true, width: 520, height: 560, resizable: false,
-    title: 'Unity speed bridge', backgroundColor: '#181b25', icon: APP_ICON,
-    webPreferences: { preload: path.join(__dirname, 'preload.js'), nodeIntegration: false, contextIsolation: true, sandbox: true, spellcheck: false },
-  });
-  bridgeWindow.loadFile(path.join(__dirname, 'bridge.html'));
-  bridgeWindow.on('closed', () => { bridgeWindow = null; });
 }
 let lastAmbientColors = null;
 function applyGameOnly() {
@@ -880,85 +612,6 @@ function updateOsapiLayout() {
   }
   visit(game.webContents.mainFrame);
 }
-const layoutScript = `(() => {
-  const sample = (element) => {
-    const rect = element.getBoundingClientRect();
-    const css = getComputedStyle(element);
-    return {
-      tag: element.tagName.toLowerCase(),
-      box: { x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height) },
-      background: css.backgroundColor, position: css.position, overflow: css.overflow,
-      display: css.display, visibility: css.visibility,
-    };
-  };
-  const candidates = [...document.querySelectorAll('canvas, iframe, video')]
-    .filter((element) => element.getBoundingClientRect().width >= 250)
-    .sort((a, b) => b.getBoundingClientRect().width * b.getBoundingClientRect().height -
-      a.getBoundingClientRect().width * a.getBoundingClientRect().height)
-    .slice(0, 5);
-  return {
-    viewport: { width: innerWidth, height: innerHeight },
-    document: [sample(document.documentElement), sample(document.body)],
-    candidates: candidates.map((element) => {
-      const ancestors = [];
-      for (let node = element; node && ancestors.length < 7; node = node.parentElement) ancestors.push(sample(node));
-      return ancestors;
-    }),
-  };
-})()`;
-async function saveLayoutReport() {
-  const report = { note: 'Geometry and colors only; no page text, cookies or URL paths.', frames: [] };
-  async function visit(frame) {
-    if (!frame) return;
-    let origin = 'unavailable';
-    try { origin = new URL(frame.url).origin; } catch {}
-    try {
-      report.frames.push({ origin, layout: await frame.executeJavaScript(layoutScript) });
-    } catch { report.frames.push({ origin, error: 'Frame unavailable' }); }
-    for (const child of frame.frames) await visit(child);
-  }
-  await visit(game.webContents.mainFrame);
-  const file = await dialog.showSaveDialog(window, {
-    defaultPath: 'criste-layout-report.json', filters: [{ name: 'JSON report', extensions: ['json'] }],
-  });
-  if (!file.canceled && file.filePath) fs.writeFileSync(file.filePath, JSON.stringify(report, null, 2));
-}
-const timingProbe = `(() => {
-  const timing = window.__cristeTimingPrototype;
-  const engines = ['cc', 'PIXI', 'Phaser', 'Laya', 'egret', 'unityInstance',
-    'UnityLoader', 'createUnityInstance', 'Module', 'Godot'];
-  const canvas = [...document.querySelectorAll('canvas')].map((element) => ({
-    width: element.width, height: element.height,
-    visibleWidth: Math.round(element.getBoundingClientRect().width),
-    visibleHeight: Math.round(element.getBoundingClientRect().height),
-  }));
-  return {
-    visible: document.visibilityState, now: performance.now(),
-    timing: timing ? {
-      cap: timing.cap, callbacks: timing.callbacks, lastReal: timing.lastReal,
-    } : null,
-    engines: Object.fromEntries(engines.map((name) => [name, typeof window[name]])),
-    canvas,
-  };
-})()`;
-async function saveTimingReport() {
-  let frame;
-  function find(current) {
-    if (!current) return;
-    if (isGameFrameUrl(current.url)) frame = current;
-    for (const child of current.frames) find(child);
-  }
-  find(game.webContents.mainFrame);
-  if (!frame) throw new Error('Game frame has not loaded yet');
-  const before = await frame.executeJavaScript(timingProbe);
-  await new Promise((resolve) => setTimeout(resolve, 1200));
-  const after = await frame.executeJavaScript(timingProbe);
-  const file = await dialog.showSaveDialog(window, {
-    defaultPath: 'criste-timing-report.json', filters: [{ name: 'JSON report', extensions: ['json'] }],
-  });
-  if (!file.canceled && file.filePath) fs.writeFileSync(file.filePath,
-    JSON.stringify({ note: 'No cookies, page text, requests or URLs are included.', before, after }, null, 2));
-}
 function secureWebContents(contents) {
   contents.setWindowOpenHandler(({ url }) => ({
     action: url.startsWith('https://') ? 'allow' : 'deny',
@@ -976,17 +629,18 @@ function secureWebContents(contents) {
         isGameFrameUrl(url))) playerStateMonitor?.reset();
   });
   contents.on('did-frame-finish-load', (_event, _main, processId, routingId) => {
-    playerStateMonitor?.installFrame(webFrameMain.fromId(processId, routingId)).catch(() => {});
+    if (playerStateMonitor) playerStateMonitor.installFrame(webFrameMain.fromId(processId, routingId)).catch(() => {});
   });
   contents.on('did-frame-navigate', (_event, _url, _code, _text, _main, processId, routingId) => {
-    playerStateMonitor?.installFrame(webFrameMain.fromId(processId, routingId)).catch(() => {});
+    if (playerStateMonitor) playerStateMonitor.installFrame(webFrameMain.fromId(processId, routingId)).catch(() => {});
   });
   contents.on('render-process-gone', () => playerStateMonitor?.reset());
   contents.on('did-create-window', (popup) => secureWebContents(popup.webContents));
 }
 
 function createWindow() {
-  window = new BrowserWindow({
+  // BaseWindow hosts the WebContentsView directly without spawning an unused shell renderer process.
+  window = new BaseWindow({
     ...settings.bounds,
     minWidth: 760, minHeight: 520,
     title: DEFAULT_WINDOW_TITLE,
@@ -994,7 +648,6 @@ function createWindow() {
     backgroundColor: '#181b25',
     show: false,
     autoHideMenuBar: true,
-    webPreferences: { preload: path.join(__dirname, 'preload.js'), nodeIntegration: false, contextIsolation: true, sandbox: true, spellcheck: false },
   });
   playerTitle = attachPlayerWindowTitle(window);
   game = new WebContentsView({
@@ -1003,11 +656,8 @@ function createWindow() {
   window.contentView.addChildView(game);
   resizeGame();
   window.on('resize', resizeGame);
-  window.once('ready-to-show', () => { if (!window.isDestroyed()) window.show(); });
   window.on('restore', wakeGameViewSoon);
   window.on('show', wakeGameViewSoon);
-  window.on('enter-full-screen', publish);
-  window.on('leave-full-screen', publish);
   window.on('close', () => {
     clearInterval(ambientTimer);
     discordPresence?.stop();
@@ -1018,9 +668,7 @@ function createWindow() {
   secureWebContents(game.webContents);
   game.webContents.on('render-process-gone', (_event, details) => {
     recordProcessExit('game-renderer', details);
-    playerApiDiagnostic?.finish('renderer-exit');
     status = `Game renderer exited: ${details.reason} (${details.exitCode}). Use Reload to retry.`;
-    publish();
   });
   game.webContents.on('context-menu', (event, params) => {
     event.preventDefault();
@@ -1028,32 +676,25 @@ function createWindow() {
   });
   game.webContents.on('did-frame-finish-load', (_event, isMainFrame, processId, routingId) => {
     if (isMainFrame) { applyGameOnly(); updateAmbientTimer(); }
-    applyOsapiLayout(webFrameMain.fromId(processId, routingId));
-    applyFpsToFrame(processId, routingId);
-    injectClock(webFrameMain.fromId(processId, routingId));
     const frame = webFrameMain.fromId(processId, routingId);
-    playerApiDiagnostic?.installFrame(frame).catch(() => {});
-    if (settings.bridgeEnabled && isGameFrameUrl(frame?.url)) {
-      setTimeout(() => { if (settings.bridgeEnabled) sendUnitySpeed(settings.speed).catch(() => {}); }, 5000);
-    }
-  });
-  game.webContents.on('did-frame-navigate', (_event, _url, _code, _text, _isMainFrame, processId, routingId) => {
-    playerApiDiagnostic?.installFrame(webFrameMain.fromId(processId, routingId)).catch(() => {});
+    if (!frame) return;
+    applyOsapiLayout(frame);
+    applyFpsToFrame(frame);
+    injectClock(frame);
   });
   game.webContents.on('did-navigate', (_event, url) => {
     try { status = new URL(url).hostname; } catch { status = 'Game'; }
-    publish();
     updateAmbientTimer();
   });
   game.webContents.on('did-fail-load', (_event, code, description, url, isMainFrame) => {
-    if (isMainFrame && code !== -3) { status = `Load failed: ${description}`; publish(); }
+    if (isMainFrame && code !== -3) status = `Load failed: ${description}`;
   });
   game.webContents.setAudioMuted(settings.mute);
   game.webContents.setZoomFactor(settings.zoom);
   window.setAlwaysOnTop(settings.pin);
   updateMinimumSize();
-  window.loadFile(path.join(__dirname, 'index.html'));
-  game.webContents.loadURL(HOME).catch((error) => { status = error.message; publish(); });
+  game.webContents.loadURL(HOME).catch((error) => { status = error.message; });
+  window.show();
 }
 
 let taiwanConverters;
@@ -1234,7 +875,7 @@ async function serveBundle(request) {
   } catch (error) {
     fontInfo?.cancel();
     // An unrecognized build loads unmodified instead of failing.
-    status = `Language patch unavailable for ${kind} data: ${error.message}`; publish();
+    status = `Language patch unavailable for ${kind} data: ${error.message}`;
     return new Response(original, { headers });
   }
 }
@@ -1274,7 +915,7 @@ app.whenReady().then(() => {
     callback({ requestHeaders: headers });
   });
   gameSession.protocol.handle(PATCH_SCHEME, (request) => serveBundle(request).catch((error) => {
-    status = `Language patch failed: ${error.message}`; publish();
+    status = `Language patch failed: ${error.message}`;
     return new Response('Game bundle unavailable', { status: 502 });
   }));
   gameSession.webRequest.onBeforeRequest({ urls: [`https://${OSS_HOST}/*`, `${R18_RESOURCES}*`] }, (details, callback) => {
@@ -1294,17 +935,10 @@ app.whenReady().then(() => {
     knowBundle(details.url).then(() => callback(patchesBundle(settings.gameLanguage, details.url, bundleCatalog)
       ? { redirectURL: patchUrl(details.url) } : {}), () => callback({}));
   });
-  ipcMain.handle('client:command', async (event, command, value) => {
-    if (event.sender !== window.webContents && event.sender !== bridgeWindow?.webContents)
-      throw new Error('Untrusted sender');
-    if (['bridgeSettings', 'tryUnityGuesses', 'analyzeUnityBuild', 'inspectUnityRuntime', 'probeUnityPointers'].includes(command) &&
-        event.sender !== bridgeWindow?.webContents) throw new Error('Open Unity bridge settings first');
-    return runCommand(command, value);
-  });
   createWindow();
-  updatePresence().catch(() => { status = 'Could not start Discord presence'; publish(); });
+  updatePresence().catch(() => { status = 'Could not start Discord presence'; });
   scheduleUpdateChecks();
-  app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
+  app.on('activate', () => { if (BaseWindow.getAllWindows().length === 0) createWindow(); });
 });
 app.on('window-all-closed', () => app.quit());
 app.on('before-quit', () => { discordPresence?.stop(); playerStateMonitor?.stop().catch(() => {}); });

@@ -6,7 +6,6 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const { PlayerStateMonitor } = require('../src/player-state-monitor');
-const { PlayerApiFrameDiagnostic } = require('../src/player-api-frame-diagnostic');
 const { scalar, message, initialPlayerRequest, initialPlayerReply } = require('./fixtures/player-protobuf.cjs');
 const profile = fs.mkdtempSync(path.join(process.env.LOCALAPPDATA, 'Temp', 'opencode', 'criste-polling-test-'));
 app.setPath('userData', profile);
@@ -35,7 +34,7 @@ app.whenReady().then(async () => {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const origin = `http://127.0.0.1:${server.address().port}`;
   const window = new BrowserWindow({ show: false, webPreferences: { sandbox: true } });
-  let monitor, diagnostic, offset = 0;
+  let monitor, offset = 0;
   const base = Date.now();
   try {
     await window.loadURL(origin + '/portal');
@@ -44,14 +43,12 @@ app.whenReady().then(async () => {
     const frame = { processId: game.processId, routingId: game.routingId, url: 'https://games.mofushippo.com/game/',
       executeJavaScript(source) {
         source = source.replace("return url.protocol === 'https:' && url.hostname === 'games.mofushippo.com';",
-          `return (url.protocol === 'https:' && url.hostname === 'games.mofushippo.com') || url.origin === ${JSON.stringify(origin)};`)
-          .replace("['https:', 'wss:']", "['https:', 'wss:', 'http:']");
+          `return (url.protocol === 'https:' && url.hostname === 'games.mofushippo.com') || url.origin === ${JSON.stringify(origin)};`);
         return game.executeJavaScript(source);
       } };
     let player;
     monitor = new PlayerStateMonitor(() => [frame], value => { player = value; }, { polling: true, now: () => base + offset });
     await monitor.start();
-    diagnostic = new PlayerApiFrameDiagnostic(() => [frame]); await diagnostic.start();
     await session.defaultSession.cookies.set({ url: origin, name: 'game-auth', value: 'PRIVATE_COOKIE_ONE' });
     const original = await game.executeJavaScript(`(async () => {
       const response = await fetch('/game/', { method: 'POST', credentials: 'include',
@@ -95,8 +92,6 @@ app.whenReady().then(async () => {
     assert.equal(player.stamina, 130);
     assert.equal(monitor.refreshState.status, 'Last gameplay refresh succeeded');
     assert.deepEqual(requests[3].bytes, requestBody, 'Refresh replays initialization, never stage completion');
-    const report = await diagnostic.stopAndReport();
-    assert.equal(JSON.stringify(report).includes('PRIVATE_'), false);
     assert.equal(window.webContents.debugger.isAttached(), false);
     unrecognized = true;
     offset = 141000; await game.executeJavaScript(`window.__fixtureNow = ${base + offset}`); await monitor.scan(); await monitor.scan();
@@ -120,7 +115,7 @@ app.whenReady().then(async () => {
     console.log('ELECTRON_ONE_MINUTE_PLAYER_POLLING_PRESENCE_RETENTION_OK');
     console.log('ELECTRON_XHR_GAMEPLAY_TRIGGERED_PLAYER_REFRESH_OK');
   } finally {
-    diagnostic?.finish(); await monitor?.stop(); window.destroy();
+    await monitor?.stop(); window.destroy();
     await new Promise(resolve => server.close(resolve));
   }
   app.exit(0);

@@ -36,7 +36,8 @@ function createClock(nativeNow, initialSpeed = 1) {
 function gameClockScript(speed) {
   const initial = SPEEDS.includes(speed) ? speed : 1;
   return `(() => {
-    if (!${JSON.stringify(GAME_FRAME_ORIGINS)}.includes(location.origin) || window.__cristeClock) return;
+    if (!${JSON.stringify(GAME_FRAME_ORIGINS)}.includes(location.origin)) return;
+    if (window.__cristeClock) { window.__cristeClock.setSpeed(${initial}); return; }
     const native = performance.now.bind(performance);
     const state = { speed: ${initial}, realBase: native(), virtualBase: 0 };
     state.virtualBase = state.realBase;

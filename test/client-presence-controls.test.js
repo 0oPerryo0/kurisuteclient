@@ -61,13 +61,11 @@ function fixture(saved) {
     globalThis.controls = {
       initialize(mockWindow, mockTitle, mockGame) { settings = readSettings(); window = mockWindow; playerTitle = mockTitle; game = mockGame; },
       command: runCommand, showMenu: showClientMenu, state, updatePresence,
-      diagnosticsAvailable: () => [inspectStoryUi, inspectStoryRuntime, startPlayerApiDiagnostic, savePlayerApiDiagnostic]
-        .every(value => typeof value === 'function'),
     };
   `, context, { filename: mainPath });
   const controls = context.controls;
   const reloads = [];
-  controls.initialize({ isDestroyed: () => false, isFullScreen: () => false, webContents: { send() {} } },
+  controls.initialize({ isDestroyed: () => false, isFullScreen: () => false },
     { setPlayer(value) { titlePlayers.push(value); }, setUpdateNotice(value) { titleUpdates.push(value); } },
     { webContents: { reload() { reloads.push(true); } } });
   return { controls, monitors, clients, dialogs, titlePlayers, writes, reloads, titleUpdates, releaseChecks,
@@ -76,14 +74,18 @@ function fixture(saved) {
     useDownloadFolder() { return (env.PORTABLE_EXECUTABLE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'criste-client-update-'))); } };
 }
 
-test('client menu hides diagnostics and separate nickname/refresh switches while labelling presence stable', () => {
+test('client menu omits obsolete diagnostics and separate nickname/refresh switches while labelling presence stable', async () => {
   const f = fixture();
   const menu = f.menu(), presence = menu.find(item => item.label === 'Discord Rich Presence (stable)');
   assert.ok(presence);
   assert.deepEqual(Array.from(presence.submenu, item => item.label), ['Enable', 'Status / player preview…', 'Disabled']);
   const labels = Array.from(menu, item => item.label || '').join('\n');
   assert.doesNotMatch(labels, /story.*diagnostic|story.*runtime|player API|refresh player data|share in-game nickname/i);
-  assert.equal(f.controls.diagnosticsAvailable(), true, 'Hide controls without deleting diagnostic implementations');
+  for (const obsolete of ['bridge', 'bridgeSettings', 'tryUnityGuesses', 'analyzeUnityBuild', 'inspectUnityRuntime',
+    'probeUnityPointers', 'storyDiagnostic', 'storyRuntimeProbe', 'startPlayerApiDiagnostic', 'savePlayerApiDiagnostic',
+    'layoutReport', 'timingReport']) {
+    await assert.rejects(f.controls.command(obsolete), /Unknown command/);
+  }
 });
 
 test('one Enable consent turns on nickname and automatic player refresh; disabling stops both', async () => {

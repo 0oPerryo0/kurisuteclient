@@ -22,7 +22,7 @@ function attachPlayerWindowTitle(window, originalTitle = DEFAULT_WINDOW_TITLE) {
     lastTitle = next;
     window.setTitle(next);
   };
-  window.webContents.on('page-title-updated', (event, title) => {
+  window.webContents?.on('page-title-updated', (event, title) => {
     event.preventDefault(); originalTitle = title || DEFAULT_WINDOW_TITLE; apply();
   });
   apply();
