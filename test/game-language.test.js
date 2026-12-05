@@ -226,13 +226,56 @@ test('reads character coverage from embedded TrueType cmap tables', () => {
   assert.deepEqual([...coverage], [0x786e, 0x786f, 0x7870]);
 });
 
-test('redirects the scene bundle for any patched language and the table bundle only for Traditional Chinese', () => {
+test('fills missing CN cells from JP in both Simplified and Traditional modes without converting Japanese text', () => {
+  const withMissing = table([
+    ['索引', '', '中文', '', '', '是否重复', '检索用'],
+    ['notes', '', '', '日语', '', '', ''],
+    ['ID', '', 'CN', 'JP', 'EN', 'IsCommon', ''],
+    ['string', '', 'string', 'string', '', 'string', ''],
+    ['Confirm', '', '确认', '確認', '', '', ''],
+    ['Skill_10203111_Name', '腐食', '', '腐食', '', '', '1'],
+    ['Skill_10203112_Name', 'スロウスプレー', '', 'スロウスプレー', '', '', '1'],
+    ['Skill_10203121_Name', '魔女の晩餐', '', '魔女の晩餐', '', '', '1'],
+    ['EmptyBoth', '', '', '', '', '', ''],
+  ]);
+  const zh = convertLanguageTable(withMissing, null, null);
+  const zhRows = readTable(zh.bytes).rows;
+  assert.equal(zh.converted, 0);
+  assert.equal(zh.fallback, 3);
+  assert.deepEqual(zhRows[4], ['Confirm', '', '确认', '確認', '', '', '']);
+  assert.deepEqual(zhRows[5], ['Skill_10203111_Name', '腐食', '腐食', '腐食', '', '', '1']);
+  assert.deepEqual(zhRows[6], ['Skill_10203112_Name', 'スロウスプレー', 'スロウスプレー', 'スロウスプレー', '', '', '1']);
+  assert.deepEqual(zhRows[7], ['Skill_10203121_Name', '魔女の晩餐', '魔女の晩餐', '魔女の晩餐', '', '', '1']);
+  assert.deepEqual(zhRows[8], ['EmptyBoth', '', '', '', '', '', '']);
+
+  const seen = [];
+  const tw = convertLanguageTable(withMissing, new Set(), () => (text) => {
+    seen.push(text);
+    return fakeConverters.toTaiwan(text.replace(/晩/g, 'BROKEN'));
+  });
+  const twRows = readTable(tw.bytes).rows;
+  assert.equal(tw.converted, 1);
+  assert.equal(tw.fallback, 3);
+  assert.deepEqual(seen, ['确认'], 'Japanese fallback cells are never passed through OpenCC');
+  assert.deepEqual(twRows[4], ['Confirm', '', '確認', '確認', '', '确认', '']);
+  assert.deepEqual(twRows[7], ['Skill_10203121_Name', '魔女の晩餐', '魔女の晩餐', '魔女の晩餐', '', '', '1']);
+
+  const bundle = unityFs([{ name: 'CAB-tables', bytes: serialized([['Story1', storyTable()], ['Language', withMissing]]) }], 100);
+  const patchedZh = patchTableBundle(bundle);
+  assert.equal(patchedZh.converted, 0);
+  assert.equal(patchedZh.fallback, 3);
+  const zhAssets = readTextAssets(nodeData(patchedZh.bytes)['CAB-tables']);
+  assert.equal(readTable(zhAssets.get('Language')).rows[5][2], '腐食');
+  assert.equal(readTable(zhAssets.get('Language')).rows[4][2], '确认');
+});
+
+test('redirects the scene and table bundles for any patched language and font only for Simplified Chinese', () => {
   const scene = BASE + 'defaultpackage_assets_localresources_scene.bundle?t=639275514144400000';
   const tableUrl = BASE + 'defaultpackage_assets_localresources_table.bundle';
   assert.equal(bundleKind(scene), 'scene');
   assert.equal(patchesBundle('ja', scene), false);
   assert.equal(patchesBundle('zh', scene), true);
-  assert.equal(patchesBundle('zh', tableUrl), false);
+  assert.equal(patchesBundle('zh', tableUrl), true);
   assert.equal(patchesBundle('tw', tableUrl), true);
   assert.equal(patchesBundle('tw', BASE + 'defaultpackage_assets_localresources_font.bundle'), false);
   for (const other of [BASE + 'defaultpackage_assets_localresources_uiprefab.bundle',
@@ -263,7 +306,7 @@ test('R18 CDN bundles are recognized by manifest hash, including the font beside
   assert.equal(patchesBundle('zh', url(hashes.scene), catalog), true);
   assert.equal(patchesBundle('ja', url(hashes.scene), catalog), false);
   assert.equal(patchesBundle('tw', url(hashes.table), catalog), true);
-  assert.equal(patchesBundle('zh', url(hashes.table), catalog), false);
+  assert.equal(patchesBundle('zh', url(hashes.table), catalog), true);
   assert.equal(patchesBundle('tw', url(hashes.font), catalog), false);
   assert.equal(patchesBundle('zh', url(hashes.font), catalog), true);
   assert.equal(patchesBundle('ja', url(hashes.font), catalog), false);
