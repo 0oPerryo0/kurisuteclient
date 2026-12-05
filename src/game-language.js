@@ -1,4 +1,3 @@
-const { readBundle, writeBundle, readTextAssets, replaceTextAssets } = require('./unity-bundle');
 const { bundleSource } = require('./yoo-manifest');
 
 // value is GameConfig.LANGUAGE_TYPE in the game's HotUpdate.dll: 简体中文, 英语, 日语, 繁体中文.
@@ -70,6 +69,7 @@ function findGameConfigs(bytes) {
 function patchSceneBundle(bytes, language) {
   const choice = LANGUAGES[language];
   if (!choice) throw new Error(`Unknown language ${language}`);
+  const { readBundle, writeBundle } = require('./unity-bundle');
   const bundle = readBundle(bytes);
   let patched = 0;
   for (const node of bundle.nodes.filter((item) => SCENE_FILE.test(item.name))) {
@@ -320,20 +320,25 @@ function convertLanguageTable(bytes, storyIds, makeConverter = null) {
 }
 
 function patchTableBundle(bytes, makeConverter = null) {
+  const { readBundle, writeBundle, readTextAssets, replaceTextAssets } = require('./unity-bundle');
   const bundle = readBundle(bytes);
   let converted = -1, fallback = 0;
+  let directOutput = null;
+  const singleNode = bundle.nodes.length === 1;
   for (const node of bundle.nodes) {
     let assets;
     try { assets = readTextAssets(node.bytes); } catch { continue; }
     if (!assets.has('Language')) continue;
     const storyIds = makeConverter ? storyTextIds(assets) : null;
     const result = convertLanguageTable(assets.get('Language'), storyIds, makeConverter);
-    node.bytes = replaceTextAssets(node.bytes, new Map([['Language', result.bytes]])).bytes;
+    const rewritten = replaceTextAssets(node.bytes, new Map([['Language', result.bytes]]), singleNode ? bundle : null).bytes;
+    if (singleNode) { directOutput = rewritten; node.bytes = null; }
+    else node.bytes = rewritten;
     converted = result.converted;
     fallback = result.fallback;
   }
   if (converted < 0) throw new Error('Language table not found in this game build');
-  return { bytes: writeBundle(bundle), converted, fallback };
+  return { bytes: directOutput || writeBundle(bundle), converted, fallback };
 }
 
 module.exports = {

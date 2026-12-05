@@ -15,9 +15,21 @@
     "appId": "local.criste.desktop.prototype",
     "productName": "クリステの遺宝",
     "asar": true,
+    "electronLanguages": [
+      "en-US",
+      "ja",
+      "zh-CN",
+      "zh-TW"
+    ],
     "files": [
       "src/**/*",
-      "package.json"
+      "package.json",
+      "!node_modules/opencc-js/dist/esm/**",
+      "!node_modules/opencc-js/dist/esm-lib/**",
+      "!node_modules/opencc-js/dist/umd/cn2t.js",
+      "!node_modules/opencc-js/dist/umd/t2cn.js",
+      "!node_modules/opencc-js/types/**",
+      "!node_modules/opencc-js/{README*,CHANGELOG.md}"
     ],
     "win": {
       "target": "portable",
