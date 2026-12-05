@@ -20,20 +20,34 @@ function bundleSource(url) {
   } catch { return null; }
 }
 
+const BUNDLE_SUFFIX = Buffer.from('.bundle', 'latin1');
+
 // Bundle records hold a u16-length bundle name, a u32 Unity CRC, then a u16-length MD5 hex file hash.
 // Only that exact shape is accepted; a name seen with two different hashes is dropped.
 function manifestBundles(bytes) {
   const found = new Map(), conflicted = new Set();
   if (!bytes || bytes.length > MAX_MANIFEST) return found;
-  const text = Buffer.from(bytes).toString('latin1');
-  const pattern = /[a-z0-9_]{1,200}\.bundle/g;
-  for (let match; (match = pattern.exec(text));) {
-    const start = match.index, end = start + match[0].length;
-    if (start < 2 || bytes.readUInt16LE(start - 2) !== match[0].length) continue;
-    if (end + 6 + 32 > bytes.length || bytes.readUInt16LE(end + 4) !== 32) continue;
-    const hash = text.slice(end + 6, end + 38);
-    if (!/^[0-9a-f]{32}$/.test(hash)) continue;
-    const name = match[0];
+  const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
+  const len = buf.length;
+  for (let dot = buf.indexOf(BUNDLE_SUFFIX, 0); dot >= 0; dot = buf.indexOf(BUNDLE_SUFFIX, dot + 7)) {
+    const end = dot + 7;
+    if (end + 38 > len || buf.readUInt16LE(end + 4) !== 32) continue;
+    const minStart = dot > 200 ? dot - 200 : 0;
+    let start = dot;
+    while (start > minStart) {
+      const b = buf[start - 1];
+      if ((b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b === 95) start--;
+      else break;
+    }
+    if (start === dot || start < 2 || buf.readUInt16LE(start - 2) !== end - start) continue;
+    let hexOk = true;
+    for (let i = end + 6, stop = end + 38; i < stop; i++) {
+      const b = buf[i];
+      if (!((b >= 48 && b <= 57) || (b >= 97 && b <= 102))) { hexOk = false; break; }
+    }
+    if (!hexOk) continue;
+    const name = buf.toString('latin1', start, end);
+    const hash = buf.toString('latin1', end + 6, end + 38);
     if (found.has(name) && found.get(name) !== hash) conflicted.add(name);
     found.set(name, hash);
   }

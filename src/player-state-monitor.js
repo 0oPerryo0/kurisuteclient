@@ -10,6 +10,11 @@ class PlayerStateMonitor {
     this.polling = polling;
     this.now = now;
     this.readerId = randomUUID();
+    const idJson = JSON.stringify(this.readerId);
+    this.installScript = playerStateFrameScript(this.readerId, this.shareName, this.polling);
+    this.snapshotScript = `(() => { const r = window.__cristePresencePlayerReader; return r && r.readerId === ${idJson} && r.active() ? r.snapshot() : false; })()`;
+    this.pollScript = `(() => { const r = window.__cristePresencePlayerReader; if (r?.readerId === ${idJson}) return r.pollIfDue(); })()`;
+    this.stopScript = `(() => { const r = window.__cristePresencePlayerReader; if (r?.readerId === ${idJson}) r.stop(); })()`;
     this.frames = new Map();
     this.retiredDocuments = new Map();
     this.frameRefs = new Map();
@@ -25,7 +30,7 @@ class PlayerStateMonitor {
   }
   async installFrame(frame) {
     if (!this.active || !frame || !isGameFrameUrl(frame.url)) return;
-    await frame.executeJavaScript(playerStateFrameScript(this.readerId, this.shareName, this.polling));
+    await frame.executeJavaScript(this.installScript);
   }
   snapshot() {
     if (!this.player) return null;
@@ -62,11 +67,15 @@ class PlayerStateMonitor {
         seen.add(key);
         this.frameRefs.set(key, frame);
         try {
-          await this.installFrame(frame);
-          const snapshot = await frame.executeJavaScript(`(() => {
-            const reader = window.__cristePresencePlayerReader;
-            return reader?.readerId === ${JSON.stringify(this.readerId)} ? reader.snapshot() : null;
-          })()`);
+          // Probe with a tiny script first; only inject the full observer when absent or replaced.
+          let snapshot = await frame.executeJavaScript(this.snapshotScript);
+          if (snapshot === false) {
+            if (!this.active) break;
+            await this.installFrame(frame);
+            if (!this.active) break;
+            snapshot = await frame.executeJavaScript(this.snapshotScript);
+            if (snapshot === false) snapshot = null;
+          }
           if (!this.active) break;
           readable.add(key);
           const previous = this.frames.get(key);
@@ -93,10 +102,7 @@ class PlayerStateMonitor {
       const ownerFrame = this.frameRefs.get(this.owner);
       if (this.active && this.polling && ownerFrame && readable.has(this.owner) && this.refreshState?.armed &&
           !this.refreshState.busy && this.now() >= this.refreshState.nextPollAt) {
-        try { await ownerFrame.executeJavaScript(`(() => {
-          const reader = window.__cristePresencePlayerReader;
-          if (reader?.readerId === ${JSON.stringify(this.readerId)}) return reader.pollIfDue();
-        })()`); } catch { /* The frame may navigate during refresh. */ }
+        try { await ownerFrame.executeJavaScript(this.pollScript); } catch { /* The frame may navigate during refresh. */ }
       }
       if (this.active) this.onState(this.snapshot());
     })();
@@ -107,10 +113,7 @@ class PlayerStateMonitor {
     await this.scanning?.catch(() => {});
     for (const frame of this.getFrames()) {
       if (!isGameFrameUrl(frame.url)) continue;
-      try { await frame.executeJavaScript(`(() => {
-        const reader = window.__cristePresencePlayerReader;
-        if (reader?.readerId === ${JSON.stringify(this.readerId)}) reader.stop();
-      })()`); } catch { /* Frame may already be closed. */ }
+      try { await frame.executeJavaScript(this.stopScript); } catch { /* Frame may already be closed. */ }
     }
     this.frames.clear(); this.retiredDocuments.clear(); this.frameRefs.clear();
   }

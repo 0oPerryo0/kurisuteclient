@@ -9,23 +9,24 @@ function summarizePlayerProtobuf(bytes, onPlayer, includeNickname = false) {
     let at = start;
     const fields = [];
     const smallVarint = () => {
-      let value = 0;
+      let value = 0, mul = 1;
       for (let i = 0; i < 5; i++) {
         if (at >= end) throw new Error('Truncated');
         const byte = bytes[at++];
-        value += (byte & 127) * 2 ** (7 * i);
+        value += (byte & 127) * mul;
         if (!(byte & 128)) {
           if (value > 0xffffffff) throw new Error('Overflow');
           return value;
         }
+        mul *= 128;
       }
       throw new Error('Overflow');
     };
     while (at < end) {
       if (fields.length >= 8192) throw new Error('Field limit');
-      const tag = smallVarint(), number = Math.floor(tag / 8), wireType = tag % 8;
+      const tag = smallVarint(), number = Math.floor(tag / 8), wireType = tag & 7;
       if (!number || number > 0x1fffffff) throw new Error('Invalid field');
-      let start = at;
+      let fieldStart = at;
       if (wireType === 0) {
         for (let i = 0; ; i++) {
           if (at >= end || i >= 10) throw new Error('Invalid scalar');
@@ -35,31 +36,35 @@ function summarizePlayerProtobuf(bytes, onPlayer, includeNickname = false) {
         }
       } else if (wireType === 1) at += 8;
       else if (wireType === 5) at += 4;
-      else if (wireType === 2) { const size = smallVarint(); start = at; at += size; }
+      else if (wireType === 2) { const size = smallVarint(); fieldStart = at; at += size; }
       else throw new Error('Unsupported wire type');
       if (at > end) throw new Error('Truncated');
       // Offsets remain local; never include them or body slices in the returned report.
-      fields.push({ number, wireType, start, end: at });
+      fields.push({ number, wireType, start: fieldStart, end: at });
     }
     return fields;
   };
   const integer = (field) => {
     if (field.wireType !== 0 || field.end - field.start > 5) return null;
-    let value = 0;
-    for (let at = field.start; at < field.end; at++) value += (bytes[at] & 127) * 2 ** (7 * (at - field.start));
+    let value = 0, mul = 1;
+    for (let at = field.start; at < field.end; at++) {
+      value += (bytes[at] & 127) * mul;
+      mul *= 128;
+    }
     return value <= 0x7fffffff ? value : null;
   };
   try {
     const envelope = scan(0, bytes.length);
-    const ids = envelope.filter((field) => field.number === 1);
-    if (ids.length !== 1 || ids[0].wireType !== 0) return null;
-    // Never interpret login replies (including IDs/tokens), error replies, or mixed payloads.
-    const codes = envelope.filter((field) => field.number === 5);
-    if (codes.length > 1 || codes.some((field) => integer(field) !== 0)) return null;
-    if (envelope.some((field) => [2, 3, 4].includes(field.number) && field.wireType !== 2)) return null;
-    const payloads = envelope.filter((field) => field.number >= 10);
-    if (payloads.length !== 1 || payloads[0].wireType !== 2) return null;
-    const payload = payloads[0];
+    let idCount = 0, codeCount = 0, payload = null, payloadCount = 0;
+    for (let i = 0; i < envelope.length; i++) {
+      const field = envelope[i], n = field.number;
+      if (n === 1) { if (++idCount > 1 || field.wireType !== 0) return null; }
+      // Never interpret login replies (including IDs/tokens), error replies, or mixed payloads.
+      else if (n === 5) { if (++codeCount > 1 || integer(field) !== 0) return null; }
+      else if (n === 2 || n === 3 || n === 4) { if (field.wireType !== 2) return null; }
+      else if (n >= 10) { if (++payloadCount > 1 || field.wireType !== 2) return null; payload = field; }
+    }
+    if (idCount !== 1 || payloadCount !== 1) return null;
     const initial = payload.number === 101;
     const energyMessages = { 1022: 'UpdateEnergySC', 3003: 'StartGameLevelSC',
       3033: 'StartEventStageSC', 3053: 'StartTowerStageSC' };
@@ -74,14 +79,22 @@ function summarizePlayerProtobuf(bytes, onPlayer, includeNickname = false) {
     const members = scan(payload.start, payload.end);
     const candidates = [];
     const player = { initial, envelopeField: payload.number };
-    for (const target of wanted) {
-      const matches = members.filter((field) => field.number === target.number);
-      if (matches.length > 1 || matches.some((field) => field.wireType !== (target.type === 'string' ? 2 : 0))) return null;
+    let nameField = null;
+    for (let t = 0; t < wanted.length; t++) {
+      const target = wanted[t], expectedWire = target.type === 'string' ? 2 : 0;
+      let match = null;
+      for (let m = 0; m < members.length; m++) {
+        const field = members[m];
+        if (field.number !== target.number) continue;
+        if (match || field.wireType !== expectedWire) return null;
+        match = field;
+      }
+      if (target.number === 4) nameField = match;
       const candidate = { path: path + '.' + target.name, category: target.category,
-        type: target.type, fieldNumber: target.number, present: matches.length === 1 };
-      if (target.type === 'string' || !matches.length) candidate.valueOmitted = true;
+        type: target.type, fieldNumber: target.number, present: !!match };
+      if (target.type === 'string' || !match) candidate.valueOmitted = true;
       else {
-        const value = integer(matches[0]);
+        const value = integer(match);
         if (value === null) return null;
         candidate.sample = value;
         player[target.category === 'level' ? 'level' : 'stamina'] = value;
@@ -90,14 +103,12 @@ function summarizePlayerProtobuf(bytes, onPlayer, includeNickname = false) {
     }
     // Only the opt-in live reader uses this callback. Diagnostics never receive a name.
     if (typeof onPlayer === 'function') {
-      if (includeNickname && initial) {
-        const name = members.find((field) => field.number === 4);
-        if (name && name.end - name.start <= 256) {
-          try {
-            player.nickname = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(name.start, name.end))
-              .replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 48);
-          } catch { /* Invalid nickname text is not shared. */ }
-        }
+      if (includeNickname && initial && nameField && nameField.end - nameField.start <= 256) {
+        try {
+          const dec = summarizePlayerProtobuf._dec || (summarizePlayerProtobuf._dec = new TextDecoder('utf-8', { fatal: true }));
+          player.nickname = dec.decode(bytes.subarray(nameField.start, nameField.end))
+            .replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 48);
+        } catch { /* Invalid nickname text is not shared. */ }
       }
       onPlayer(player);
     }

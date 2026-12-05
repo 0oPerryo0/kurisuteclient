@@ -82,15 +82,18 @@ function patchSceneBundle(bytes, language) {
 // Game tables: big-endian row and column counts, then cells as big-endian int16 length + UTF-8.
 // Row 2 holds field names; rows 0, 1 and 3 are notes, labels and types.
 function readTable(bytes) {
+  const len = bytes.length;
+  if (len < 8) throw new Error('Corrupt game table');
   const count = bytes.readUInt32BE(0), columns = bytes.readUInt32BE(4);
   const rows = [];
   let p = 8;
-  while (p < bytes.length) {
-    const row = [];
+  while (p < len) {
+    const row = new Array(columns);
     for (let c = 0; c < columns; c++) {
+      if (p + 2 > len) throw new Error('Corrupt game table');
       const length = bytes.readInt16BE(p);
-      if (length < 0 || p + 2 + length > bytes.length) throw new Error('Corrupt game table');
-      row.push(bytes.toString('utf8', p + 2, p + 2 + length));
+      if (length < 0 || p + 2 + length > len) throw new Error('Corrupt game table');
+      row[c] = length === 0 ? '' : bytes.toString('utf8', p + 2, p + 2 + length);
       p += 2 + length;
     }
     rows.push(row);
@@ -99,56 +102,162 @@ function readTable(bytes) {
 }
 
 function writeTable({ count, columns, rows }) {
-  const parts = [Buffer.alloc(8)];
-  parts[0].writeUInt32BE(count, 0); parts[0].writeUInt32BE(columns, 4);
-  for (const row of rows) {
-    for (const cell of row) {
-      const text = Buffer.from(cell, 'utf8');
-      if (text.length > MAX_CELL) throw new Error('Game table cell too long');
-      const length = Buffer.alloc(2);
-      length.writeInt16BE(text.length, 0);
-      parts.push(length, text);
+  const totalCells = rows.length * columns;
+  const lengths = new Int32Array(totalCells);
+  let totalBytes = 8, idx = 0;
+  for (let r = 0; r < rows.length; r++) {
+    const row = rows[r];
+    for (let c = 0; c < row.length; c++) {
+      const cell = row[c];
+      const byteLen = cell.length === 0 ? 0 : Buffer.byteLength(cell, 'utf8');
+      if (byteLen > MAX_CELL) throw new Error('Game table cell too long');
+      lengths[idx++] = byteLen;
+      totalBytes += 2 + byteLen;
     }
   }
-  return Buffer.concat(parts);
+  const output = Buffer.allocUnsafe(totalBytes);
+  output.writeUInt32BE(count, 0);
+  output.writeUInt32BE(columns, 4);
+  let p = 8;
+  idx = 0;
+  for (let r = 0; r < rows.length; r++) {
+    const row = rows[r];
+    for (let c = 0; c < row.length; c++) {
+      const byteLen = lengths[idx++];
+      output.writeInt16BE(byteLen, p);
+      p += 2;
+      if (byteLen > 0) {
+        output.write(row[c], p, byteLen, 'utf8');
+        p += byteLen;
+      }
+    }
+  }
+  return output;
 }
 
 // Language IDs of story dialogue: every table with a ScenarioText field is a story script.
 function storyTextIds(assets) {
   const ids = new Set();
   for (const bytes of assets.values()) {
-    let table;
-    try { table = readTable(bytes); } catch { continue; }
-    const fields = table.rows[2] || [];
-    fields.forEach((field, column) => {
-      if (field !== 'ScenarioText') return;
-      for (const row of table.rows.slice(4)) for (const id of row[column].split(/[;,|]/)) if (id) ids.add(id);
-    });
+    const len = bytes.length;
+    if (len < 8) continue;
+    const columns = bytes.readUInt32BE(4);
+    if (!columns) continue;
+    let p = 8, rowIndex = 0, corrupt = false;
+    const scenarioCols = [];
+    // Skip rows 0 and 1 without UTF-8 decoding; decode only 12-byte field names in row 2.
+    while (p < len && rowIndex < 3) {
+      for (let c = 0; c < columns; c++) {
+        if (p + 2 > len) { corrupt = true; break; }
+        const length = bytes.readInt16BE(p);
+        if (length < 0 || p + 2 + length > len) { corrupt = true; break; }
+        if (rowIndex === 2 && length === 12 && bytes.toString('latin1', p + 2, p + 14) === 'ScenarioText') {
+          scenarioCols.push(c);
+        }
+        p += 2 + length;
+      }
+      if (corrupt) break;
+      rowIndex++;
+    }
+    if (corrupt || !scenarioCols.length) continue;
+    const isScenarioCol = columns <= 64 ? null : new Set(scenarioCols);
+    const col0 = scenarioCols[0], singleCol = scenarioCols.length === 1;
+    const found = [];
+    while (p < len) {
+      for (let c = 0; c < columns; c++) {
+        if (p + 2 > len) { corrupt = true; break; }
+        const length = bytes.readInt16BE(p);
+        if (length < 0 || p + 2 + length > len) { corrupt = true; break; }
+        if (rowIndex >= 4 && length > 0 &&
+            (singleCol ? c === col0 : (isScenarioCol ? isScenarioCol.has(c) : scenarioCols.includes(c)))) {
+          const text = bytes.toString('utf8', p + 2, p + 2 + length);
+          for (const id of text.split(/[;,|]/)) if (id) found.push(id);
+        }
+        p += 2 + length;
+      }
+      if (corrupt) break;
+      rowIndex++;
+    }
+    if (!corrupt) for (let i = 0; i < found.length; i++) ids.add(found[i]);
   }
   return ids;
 }
 
-const codepoint = (text) => [...text].length === 1 ? text.codePointAt(0) : -1;
+const singleCodepoint = (text) => {
+  if (!text) return -1;
+  const cp = text.codePointAt(0);
+  return text.length === (cp > 0xffff ? 2 : 1) ? cp : -1;
+};
 
 // Taiwan Traditional text drawn with the game's font: characters the font lacks use their
 // Japanese form (說→説) or, failing that, the Simplified form, so nothing renders blank.
 function traditionalConverter({ toTaiwan, toJapanese, toSimplified }, coverage) {
-  return (text) => {
+  if (!coverage) {
+    const fn = (text) => toTaiwan(text);
+    fn._batch = true;
+    return fn;
+  }
+  const jpCache = new Map();
+  const cnCache = new Map();
+  const fn = (text) => {
     const converted = toTaiwan(text);
-    if (!coverage) return converted;
-    return Array.from(converted, (char) => {
-      if (char.codePointAt(0) < 0x2e80 || coverage.has(char.codePointAt(0))) return char;
-      return [toJapanese(char), toSimplified(char)].find((alt) => coverage.has(codepoint(alt))) || char;
-    }).join('');
+    const len = converted.length;
+    let out = null, last = 0;
+    for (let i = 0; i < len;) {
+      const code = converted.charCodeAt(i);
+      if (code < 0x2e80) { i++; continue; }
+      const cp = (code >= 0xd800 && code <= 0xdbff && i + 1 < len) ? converted.codePointAt(i) : code;
+      const step = cp > 0xffff ? 2 : 1;
+      if (coverage.has(cp)) { i += step; continue; }
+      const char = step === 1 ? converted[i] : converted.slice(i, i + 2);
+      let jp = jpCache.get(char);
+      if (jp === undefined) {
+        const alt = toJapanese(char);
+        jp = { alt, cp: singleCodepoint(alt) };
+        jpCache.set(char, jp);
+      }
+      let chosen = char;
+      if (jp.cp >= 0 && coverage.has(jp.cp)) {
+        chosen = jp.alt;
+      } else {
+        let cn = cnCache.get(char);
+        if (cn === undefined) {
+          const alt = toSimplified(char);
+          cn = { alt, cp: singleCodepoint(alt) };
+          cnCache.set(char, cn);
+        }
+        if (cn.cp >= 0 && coverage.has(cn.cp)) chosen = cn.alt;
+      }
+      if (chosen !== char) {
+        if (out === null) out = converted.slice(0, i);
+        else out += converted.slice(last, i);
+        out += chosen;
+        last = i + step;
+      }
+      i += step;
+    }
+    return out === null ? converted : out + converted.slice(last);
   };
+  fn._batch = true;
+  return fn;
 }
 
 // The font that already draws the most of the game's Chinese UI text is the one to fit.
 function pickCoverage(fonts, sample) {
-  const chars = [...new Set(sample)].filter((char) => char.codePointAt(0) >= 0x2e80);
+  const unique = new Set();
+  for (let i = 0, len = sample.length; i < len;) {
+    const code = sample.charCodeAt(i);
+    if (code < 0x2e80) { i++; continue; }
+    const cp = (code >= 0xd800 && code <= 0xdbff && i + 1 < len) ? sample.codePointAt(i) : code;
+    unique.add(cp);
+    i += cp > 0xffff ? 2 : 1;
+  }
+  const codepoints = Array.from(unique);
   let best = null, bestCount = -1;
-  for (const font of fonts) {
-    const count = chars.filter((char) => font.has(char.codePointAt(0))).length;
+  for (let f = 0; f < fonts.length; f++) {
+    const font = fonts[f];
+    let count = 0;
+    for (let i = 0; i < codepoints.length; i++) if (font.has(codepoints[i])) count++;
     if (count > bestCount) { best = font; bestCount = count; }
   }
   return best;
@@ -161,13 +270,42 @@ function convertLanguageTable(bytes, storyIds, makeConverter) {
   const fields = table.rows[2] || [];
   const id = fields.indexOf('ID'), cn = fields.indexOf('CN'), common = fields.indexOf('IsCommon');
   if (id < 0 || cn < 0 || common < 0) throw new Error('Unexpected Language table layout');
-  const rows = table.rows.slice(4).filter((row) => !storyIds.has(row[id]));
-  const convert = makeConverter(rows.map((row) => row[cn]).join(''));
+  const rows = [];
+  const sampleParts = [];
+  for (let i = 4; i < table.rows.length; i++) {
+    const row = table.rows[i];
+    if (!storyIds.has(row[id])) {
+      rows.push(row);
+      sampleParts.push(row[cn]);
+    }
+  }
+  const sample = sampleParts.join('');
+  const convert = makeConverter(sample);
+  const cache = new Map();
+  if (convert._batch && rows.length > 32 && sample.indexOf('\x00') < 0) {
+    const unique = [];
+    for (let i = 0; i < rows.length; i++) {
+      const source = rows[i][cn];
+      if (!cache.has(source)) { cache.set(source, source); unique.push(source); }
+    }
+    const results = convert(unique.join('\x00')).split('\x00');
+    if (results.length === unique.length) {
+      for (let i = 0; i < unique.length; i++) cache.set(unique[i], results[i]);
+    } else {
+      cache.clear();
+    }
+  }
   let converted = 0;
-  for (const row of rows) {
-    const text = convert(row[cn]);
-    if (text === row[cn]) continue;
-    if (!row[common]) row[common] = row[cn];
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    const source = row[cn];
+    let text = cache.get(source);
+    if (text === undefined) {
+      text = convert(source);
+      cache.set(source, text);
+    }
+    if (text === source) continue;
+    if (!row[common]) row[common] = source;
     row[cn] = text;
     converted++;
   }

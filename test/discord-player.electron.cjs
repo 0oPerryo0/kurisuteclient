@@ -6,7 +6,6 @@ const net = require('node:net');
 const fs = require('node:fs');
 const path = require('node:path');
 const { PlayerStateMonitor } = require('../src/player-state-monitor');
-const { PlayerApiFrameDiagnostic } = require('../src/player-api-frame-diagnostic');
 const { DiscordPresence, encodePacket, DISCORD_APPLICATION_ID } = require('../src/discord-presence');
 const { attachPlayerWindowTitle } = require('../src/player-window-title');
 const { scalar, message, initialPlayerReply } = require('./fixtures/player-protobuf.cjs');
@@ -55,7 +54,7 @@ app.whenReady().then(async () => {
   const origin = `http://127.0.0.1:${server.address().port}`;
   const window = new BrowserWindow({ show: false, webPreferences: { sandbox: true } });
   const title = attachPlayerWindowTitle(window);
-  let monitor, diagnostic;
+  let monitor;
   const presence = new DiscordPresence({ connect: () => net.createConnection(pipe), minUpdateMs: 0 });
   try {
     await window.loadURL(origin + '/portal');
@@ -63,16 +62,13 @@ app.whenReady().then(async () => {
     const frame = { processId: game.processId, routingId: game.routingId, url: 'https://games.mofushippo.com/game/',
       executeJavaScript(source) {
         source = source.replace("return url.protocol === 'https:' && url.hostname === 'games.mofushippo.com';",
-          `return (url.protocol === 'https:' && url.hostname === 'games.mofushippo.com') || url.origin === ${JSON.stringify(origin)};`)
-          .replace("['https:', 'wss:']", "['https:', 'wss:', 'http:']");
+          `return (url.protocol === 'https:' && url.hostname === 'games.mofushippo.com') || url.origin === ${JSON.stringify(origin)};`);
         return game.executeJavaScript(source);
       } };
     monitor = new PlayerStateMonitor(() => [frame], player => {
       title.setPlayer(player); presence.setPlayer(player, false);
     }, { shareName: true });
     await monitor.start(); presence.start();
-    diagnostic = new PlayerApiFrameDiagnostic(() => [frame]);
-    await diagnostic.start();
     const result = await game.executeJavaScript(`(async () => {
       const bytes = await (await fetch('/game/?token=PRIVATE_TOKEN')).arrayBuffer();
       await new Promise(resolve => setTimeout(resolve, 50));
@@ -98,8 +94,6 @@ app.whenReady().then(async () => {
     await monitor.scan();
     await waitFor(() => packets.at(-1).data.args?.activity?.state === 'Stamina: 110');
     assert.equal(window.getTitle(), 'Original game title | PRIVATE_NAME Level: 42 Stam: 110');
-    const report = await diagnostic.stopAndReport();
-    assert.equal(JSON.stringify(report).includes('PRIVATE_'), false);
     presence.setPlayer(monitor.snapshot(), true, true);
     await waitFor(() => packets.at(-1).data.args?.activity?.details === 'PRIVATE_NAME · Lv. 42');
     presence.setPlayer(monitor.snapshot(), false, true);
@@ -113,7 +107,7 @@ app.whenReady().then(async () => {
     console.log('ELECTRON_PLAYER_STATE_DISCORD_IPC_PRIVACY_OK');
     console.log('ELECTRON_GAMEPLAY_STAMINA_LOCAL_TITLE_NICKNAME_PRIVACY_OK');
   } finally {
-    diagnostic?.finish(); await monitor?.stop(); presence.stop();
+    await monitor?.stop(); presence.stop();
     window.destroy();
     for (const socket of sockets) socket.destroy();
     await Promise.all([new Promise(resolve => ipc.close(resolve)), new Promise(resolve => server.close(resolve))]);

@@ -41,6 +41,11 @@ class GameAssetCache {
     this.writing = new Set();
     this.generation = 0;
     this.clearing = false;
+    this.dirReady = false;
+    this.index = null;
+    this.totalSize = 0;
+    this.indexTask = null;
+    this.trimTask = null;
   }
   files(url) {
     const key = crypto.createHash('sha256').update(url).digest('hex');
@@ -49,8 +54,11 @@ class GameAssetCache {
   async read(url) {
     const files = this.files(url);
     try {
-      const metadata = JSON.parse(await fs.promises.readFile(files.metadata, 'utf8'));
-      const stat = await fs.promises.stat(files.body);
+      const [raw, stat] = await Promise.all([
+        fs.promises.readFile(files.metadata, 'utf8'),
+        fs.promises.stat(files.body),
+      ]);
+      const metadata = JSON.parse(raw);
       if (metadata.url !== url || stat.size !== metadata.size) return null;
       return { ...files, ...metadata };
     } catch { return null; }
@@ -107,8 +115,37 @@ class GameAssetCache {
     }
     return response;
   }
+  async ensureIndex() {
+    if (this.index !== null) return;
+    if (!this.indexTask) {
+      this.indexTask = (async () => {
+        const names = await fs.promises.readdir(this.directory).catch(() => []);
+        const binNames = names.filter((name) => /^[a-f0-9]{64}\.bin$/.test(name));
+        const index = new Map();
+        let total = 0;
+        for (let i = 0; i < binNames.length; i += 64) {
+          const slice = binNames.slice(i, i + 64);
+          const entries = await Promise.all(slice.map(async (name) => {
+            const file = path.join(this.directory, name);
+            try { const stat = await fs.promises.stat(file); return { name, file, size: stat.size, time: stat.mtimeMs }; } catch { return null; }
+          }));
+          for (const entry of entries) {
+            if (!entry) continue;
+            index.set(entry.name, { file: entry.file, size: entry.size, time: entry.time });
+            total += entry.size;
+          }
+        }
+        this.index = index;
+        this.totalSize = total;
+      })().finally(() => { this.indexTask = null; });
+    }
+    await this.indexTask;
+  }
   async store(url, response, policy, generation) {
-    await fs.promises.mkdir(this.directory, { recursive: true });
+    if (!this.dirReady) {
+      await fs.promises.mkdir(this.directory, { recursive: true });
+      this.dirReady = true;
+    }
     const files = this.files(url), temp = files.body + '.tmp';
     let size = 0;
     const input = Readable.fromWeb(response.body);
@@ -122,32 +159,52 @@ class GameAssetCache {
       headers['content-length'] = String(size);
       await fs.promises.rename(temp, files.body);
       await fs.promises.writeFile(files.metadata, JSON.stringify({ url, size, headers, ...policy }));
-      await this.trim();
+      if (generation !== this.generation) return;
+      if (this.index !== null) {
+        const name = path.basename(files.body);
+        const prev = this.index.get(name);
+        if (prev) this.totalSize -= prev.size;
+        this.index.set(name, { file: files.body, size, time: Date.now() });
+        this.totalSize += size;
+        if (this.totalSize > MAX_CACHE) await this.trim();
+      } else {
+        await this.trim();
+      }
     } finally { await fs.promises.rm(temp, { force: true }).catch(() => {}); }
   }
   async trim() {
-    const names = await fs.promises.readdir(this.directory);
-    const entries = await Promise.all(names.filter((name) => /^[a-f0-9]{64}\.bin$/.test(name)).map(async (name) => {
-      const file = path.join(this.directory, name);
-      try { const stat = await fs.promises.stat(file); return { file, size: stat.size, time: stat.mtimeMs }; } catch { return null; }
-    }));
-    let total = entries.reduce((sum, entry) => sum + (entry?.size || 0), 0);
-    for (const entry of entries.filter(Boolean).sort((a, b) => a.time - b.time)) {
-      if (total <= MAX_CACHE) break;
-      await fs.promises.rm(entry.file, { force: true }).catch(() => {});
-      await fs.promises.rm(entry.file.replace(/\.bin$/, '.json'), { force: true }).catch(() => {});
-      total -= entry.size;
-    }
+    if (this.trimTask) { await this.trimTask; return; }
+    this.trimTask = (async () => {
+      await this.ensureIndex();
+      if (!this.index || this.totalSize <= MAX_CACHE) return;
+      const ordered = [...this.index.entries()].sort((a, b) => a[1].time - b[1].time);
+      for (const [name, entry] of ordered) {
+        if (this.totalSize <= MAX_CACHE) break;
+        await Promise.all([
+          fs.promises.rm(entry.file, { force: true }).catch(() => {}),
+          fs.promises.rm(entry.file.replace(/\.bin$/, '.json'), { force: true }).catch(() => {}),
+        ]);
+        this.index.delete(name);
+        this.totalSize -= entry.size;
+      }
+    })().finally(() => { this.trimTask = null; });
+    await this.trimTask;
   }
   async clear() {
     this.clearing = true;
     this.generation++;
     try {
       await Promise.all([...this.pending]);
+      await this.trimTask?.catch(() => {});
+      await this.indexTask?.catch(() => {});
+      this.index = null;
+      this.totalSize = 0;
+      this.dirReady = false;
       const names = await fs.promises.readdir(this.directory).catch(() => []);
-      for (const name of names) {
-        if (/^[a-f0-9]{64}\.(?:bin|json|bin\.tmp)$/.test(name))
-          await fs.promises.rm(path.join(this.directory, name), { force: true });
+      const targets = names.filter((name) => /^[a-f0-9]{64}\.(?:bin|json|bin\.tmp)$/.test(name));
+      for (let i = 0; i < targets.length; i += 64) {
+        await Promise.all(targets.slice(i, i + 64).map((name) =>
+          fs.promises.rm(path.join(this.directory, name), { force: true })));
       }
     } finally { this.clearing = false; }
   }
@@ -161,7 +218,8 @@ function manifestAssets(bytes, manifestUrl) {
     return [...new Set([...manifestBundles(bytes).values()].map((hash) => base + hash + '.bundle'))].slice(0, 5000);
   // YooAsset binary manifests commonly include printable bundle filenames.
   // Only extract static-file paths, never execute manifest content or guess numeric URLs.
-  const text = Buffer.from(bytes).toString('latin1');
+  const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
+  const text = buf.toString('latin1');
   const names = text.match(/[A-Za-z0-9_./-]{1,240}\.(?:bundle|unityweb|wasm|data)(?:\.(?:br|gz))?/g) || [];
   return [...new Set(names.map((name) => {
     try { const url = new URL(name, manifestUrl).href; return isGameAsset(url) ? url : null; } catch { return null; }

@@ -11,9 +11,7 @@ function fpsScript(cap) {
       let nextId = 1;
       const pending = new Map();
       let lastFrame = -Infinity;
-      const timing = window[key] = {
-        cap: 0, lastReal: null, callbacks: 0,
-      };
+      const timing = window[key] = { cap: 0 };
       window.requestAnimationFrame = function (callback) {
         const id = nextId++;
         const tick = (timestamp) => {
@@ -26,8 +24,6 @@ function fpsScript(cap) {
           }
           pending.delete(id);
           lastFrame = timestamp;
-          timing.lastReal = timestamp;
-          timing.callbacks++;
           callback(timestamp);
         };
         pending.set(id, nativeRAF(tick));
