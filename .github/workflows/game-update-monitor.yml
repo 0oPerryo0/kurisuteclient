@@ -1,0 +1,82 @@
+name: Game Update Monitor
+
+on:
+  schedule:
+    # Check every hour at :17 (fast no-op when DefaultPackage.version is unchanged).
+    - cron: '17 * * * *'
+  workflow_dispatch:
+    inputs:
+      force_notify:
+        description: 'Run full patch canary and send Discord notification even if version is unchanged'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: game-update-monitor
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+
+      - name: Load previous monitor state
+        id: state
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/game-monitor
+          issue_num="$(gh issue list --state all --label game-monitor --limit 1 --json number --jq '.[0].number // ""')"
+          echo "issue_number=$issue_num" >> "$GITHUB_OUTPUT"
+          if [ -n "$issue_num" ]; then
+            gh issue view "$issue_num" --json body --jq '.body' > /tmp/game-monitor/prev-state.md
+          fi
+
+      - name: Check official game update and run patch canary
+        id: check
+        env:
+          MONITOR_STATE_FILE: /tmp/game-monitor/prev-state.md
+          MONITOR_OUT_DIR: /tmp/game-monitor/out
+          FORCE_NOTIFY: ${{ github.event_name == 'workflow_dispatch' && inputs.force_notify == true && 'true' || 'false' }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: node scripts/game-update-monitor.js
+
+      - name: Persist monitor state to tracking issue
+        if: steps.check.outputs.updated == 'true' || steps.check.outputs.patch_ok == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_NUMBER: ${{ steps.state.outputs.issue_number }}
+          PATCH_OK: ${{ steps.check.outputs.patch_ok }}
+        run: |
+          gh label create game-monitor --description "Automated official game update monitor state" --color "0e8a16" || true
+          if [ -z "$ISSUE_NUMBER" ]; then
+            url="$(gh issue create --title "[Monitor] Game update state" --label game-monitor --body-file /tmp/game-monitor/out/issue-body.md)"
+            ISSUE_NUMBER="${url##*/}"
+          else
+            gh issue edit "$ISSUE_NUMBER" --body-file /tmp/game-monitor/out/issue-body.md
+          fi
+          if [ -f /tmp/game-monitor/out/comment-body.md ]; then
+            gh issue comment "$ISSUE_NUMBER" --body-file /tmp/game-monitor/out/comment-body.md
+          fi
+          if [ "$PATCH_OK" = "true" ]; then
+            gh issue close "$ISSUE_NUMBER" --reason completed || true
+          else
+            gh issue reopen "$ISSUE_NUMBER" || true
+          fi
+
+      - name: Fail job when client patch canary detects breakage
+        if: steps.check.outputs.patch_ok == 'false'
+        run: |
+          echo "::error::Game update ${{ steps.check.outputs.version }} broke a client patch or introduced missing glyphs. See Discord alert and [Monitor] issue."
+          exit 1
