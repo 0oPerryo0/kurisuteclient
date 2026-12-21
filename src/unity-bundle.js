@@ -3,6 +3,12 @@
 const MAX_PREFIX = 1024;
 const BLOCK_SIZE = 0x20000;
 const TEXT_ASSET = 49;
+const FONT_ASSET = 128;
+// High-frequency Simplified Chinese characters absent from standard Japanese fonts.
+// Used to detect bundled Chinese fallback fonts and CJK fonts that need a fallback.
+const SIMPLIFIED_PROBE = [...new Set('这为说时们发经进对开动关长认确备获级验购达类击览强该锁剧忆记觉种欢简剑枪满贩卖请选战钟体数还与从给让边过连运导织红线结统总问间闻门闭')]
+  .map((char) => char.codePointAt(0));
+const MIN_CJK_GLYPHS = 100;
 const UNITYFS_MAGIC = Buffer.from('UnityFS\0', 'latin1');
 const TAG_CMAP = 0x636d6170;
 const TAG_NAME = 0x6e616d65;
@@ -346,52 +352,155 @@ function rewriteObjects(file, dataOffset, objects, replace, bundleWrapper = null
   return output;
 }
 
-// Unity 2022 Font ends with fontNames[], fallbackFonts[] (local PPtrs),
-// fontRenderingMode and two flags. Match the known single-family, empty-fallback
-// layout before editing it; leave newer or differently configured fonts alone.
+// Unity 2022 Font (classId 128) ends with fontNames[], fallbackFonts[] (local PPtrs),
+// fontRenderingMode and two flags. Parse the full Font layout and inspect embedded
+// glyph coverage so fallbacks adapt automatically when game updates swap font packs.
 function fontFamilyField(family) {
-  const text = Buffer.from(family);
+  const text = Buffer.from(family, 'utf8');
   const field = Buffer.alloc(4 + align(text.length, 4));
-  field.writeInt32LE(text.length);
+  field.writeInt32LE(text.length, 0);
   text.copy(field, 4);
   return field;
 }
 
+function parseFontObject(body) {
+  if (body.length < 80) return null;
+  const nameLength = body.readInt32LE(0);
+  if (nameLength < 0 || 4 + align(nameLength, 4) + 52 > body.length) return null;
+  const name = body.toString('utf8', 4, 4 + nameLength);
+  let p = 4 + align(nameLength, 4) + 52;
+  if (p + 4 > body.length) return null;
+  const rectCount = body.readInt32LE(p);
+  if (rectCount < 0) return null;
+  p += 4 + rectCount * 44;
+  if (p + 4 > body.length) return null;
+  const kerningCount = body.readInt32LE(p);
+  if (kerningCount < 0) return null;
+  p += 4 + kerningCount * 8;
+  if (p + 8 > body.length) return null;
+  p += 4; // m_PixelScale
+  const fontDataLength = body.readInt32LE(p);
+  if (fontDataLength < 0 || p + 4 + align(fontDataLength, 4) + 16 > body.length) return null;
+  const fontData = body.subarray(p + 4, p + 4 + fontDataLength);
+  p += 4 + align(fontDataLength, 4) + 12; // m_Ascent, m_Descent, m_DefaultStyle
+  const fontNamesAt = p;
+  if (p + 4 > body.length) return null;
+  const fontNameCount = body.readInt32LE(p);
+  if (fontNameCount < 0 || fontNameCount > 64) return null;
+  p += 4;
+  const fontNames = [];
+  for (let i = 0; i < fontNameCount; i++) {
+    if (p + 4 > body.length) return null;
+    const len = body.readInt32LE(p);
+    if (len < 0 || p + 4 + align(len, 4) > body.length) return null;
+    fontNames.push(body.toString('utf8', p + 4, p + 4 + len));
+    p += 4 + align(len, 4);
+  }
+  if (p + 4 > body.length) return null;
+  const fallbackCount = body.readInt32LE(p);
+  if (fallbackCount < 0 || fallbackCount > 64) return null;
+  p += 4;
+  const fallbacks = [];
+  for (let i = 0; i < fallbackCount; i++) {
+    if (p + 12 > body.length) return null;
+    fallbacks.push({ fileId: body.readInt32LE(p), pathId: body.readBigInt64LE(p + 4) });
+    p += 12;
+  }
+  if (p + 6 !== body.length) return null;
+  const [coverage] = fontCoverage(fontData);
+  let cjkCount = 0;
+  if (coverage) for (const cp of coverage) if (cp >= 0x4e00 && cp <= 0x9fff) cjkCount++;
+  return { name, coverage: coverage || null, cjkCount, fontNamesAt, fontNames, fallbacks, tail: body.subarray(p) };
+}
+
+function selectChineseFallbacks(entries) {
+  const candidates = entries.filter((entry) => entry.parsed.coverage && entry.parsed.fontNames.length > 0);
+  const uncovered = new Set(SIMPLIFIED_PROBE);
+  const selected = [];
+  while (uncovered.size) {
+    let best = null, bestHits = 0, bestCjk = -1;
+    for (const candidate of candidates) {
+      if (selected.includes(candidate)) continue;
+      let hits = 0;
+      for (const cp of uncovered) if (candidate.parsed.coverage.has(cp)) hits++;
+      if (hits > bestHits || (hits === bestHits && hits > 0 && candidate.parsed.cjkCount > bestCjk)) {
+        best = candidate; bestHits = hits; bestCjk = candidate.parsed.cjkCount;
+      }
+    }
+    if (!best || bestHits === 0) break;
+    if (!selected.length && bestHits < Math.ceil(SIMPLIFIED_PROBE.length / 2)) break;
+    selected.push(best);
+    for (const cp of best.parsed.coverage) uncovered.delete(cp);
+  }
+  return selected;
+}
+
+function encodeFontNames(names) {
+  const count = Buffer.alloc(4);
+  count.writeInt32LE(names.length, 0);
+  return Buffer.concat([count, ...names.map(fontFamilyField)]);
+}
+
+function encodeFallbacks(fallbacks) {
+  const output = Buffer.alloc(4 + fallbacks.length * 12);
+  output.writeInt32LE(fallbacks.length, 0);
+  fallbacks.forEach(({ fileId, pathId }, index) => {
+    output.writeInt32LE(fileId, 4 + index * 12);
+    output.writeBigInt64LE(pathId, 8 + index * 12);
+  });
+  return output;
+}
+
 function patchFontBundle(bytes) {
   const bundle = readBundle(bytes);
-  let patched = 0;
+  let compatible = false;
   let directOutput = null;
   const singleNode = bundle.nodes.length === 1;
   for (const node of bundle.nodes.filter((node) => /^CAB-[0-9a-f]{32}$/i.test(node.name))) {
     const file = node.bytes;
     const { dataOffset, objects } = readSerialized(file);
-    const families = ['Gen Jyuu Gothic', 'IBM Plex Sans JP'].map(fontFamilyField);
-    const fallback = fontFamilyField('.HeitiUI TC');
-    const fonts = objects.filter((object) => object.classId === 128);
-    const target = fonts.find((object) => {
+    const parsedByObject = new Map();
+    const entries = [];
+    for (const object of objects) {
+      if (object.classId !== FONT_ASSET) continue;
       const start = dataOffset + object.start;
-      const body = file.subarray(start, start + object.size);
-      return body.toString('utf8', 4, 4 + body.readUInt32LE()) === 'STHeiti-Medium-4' &&
-        body.subarray(-10 - fallback.length, -10).equals(fallback);
-    });
-    if (!target) continue;
-    const reference = Buffer.alloc(16);
-    reference.writeInt32LE(1); // One fallback, file ID zero, path ID from this serialized file.
-    file.copy(reference, 8, target.entry, target.entry + 8);
+      const parsed = parseFontObject(file.subarray(start, start + object.size));
+      if (!parsed) continue;
+      const entry = { object, pathId: file.readBigInt64LE(object.entry), parsed };
+      parsedByObject.set(object, entry);
+      entries.push(entry);
+    }
+    const fallbacks = selectChineseFallbacks(entries);
+    if (!fallbacks.length) continue;
+    compatible = true;
+    const fallbackSet = new Set(fallbacks);
+    const coveredProbe = SIMPLIFIED_PROBE.filter((cp) => fallbacks.some((fb) => fb.parsed.coverage.has(cp)));
+    let changed = false;
     const rewritten = rewriteObjects(file, dataOffset, objects, (object, body) => {
-      if (object.classId !== 128 || body.length < 14 || body.readUInt32LE(body.length - 10) !== 0) return body;
-      const family = families.find((field) => body.subarray(-10 - field.length, -10).equals(field));
-      if (!family) return body;
-      const count = body.length - 14 - family.length;
-      if (count < 0 || body.readUInt32LE(count) !== 1) return body;
-      const names = Buffer.from([2, 0, 0, 0]);
-      patched++;
-      return Buffer.concat([body.subarray(0, count), names, family, fallback, reference, body.subarray(-6)]);
+      const entry = parsedByObject.get(object);
+      if (!entry || fallbackSet.has(entry)) return body;
+      const { parsed } = entry;
+      if (!parsed.coverage || parsed.cjkCount < MIN_CJK_GLYPHS) return body;
+      if (!coveredProbe.some((cp) => !parsed.coverage.has(cp))) return body;
+      const names = [...parsed.fontNames];
+      const refs = [...parsed.fallbacks];
+      let updated = false;
+      for (const fb of fallbacks) {
+        const family = fb.parsed.fontNames[0];
+        if (family && !names.includes(family)) { names.push(family); updated = true; }
+        if (!refs.some((ref) => ref.fileId === 0 && ref.pathId === fb.pathId)) {
+          refs.push({ fileId: 0, pathId: fb.pathId });
+          updated = true;
+        }
+      }
+      if (!updated) return body;
+      changed = true;
+      return Buffer.concat([body.subarray(0, parsed.fontNamesAt), encodeFontNames(names), encodeFallbacks(refs), parsed.tail]);
     }, singleNode ? bundle : null);
     if (singleNode) { directOutput = rewritten; node.bytes = null; }
-    else node.bytes = rewritten;
+    else if (changed) node.bytes = rewritten;
   }
-  if (!patched) throw new Error('Compatible Simplified Chinese font fallback layout not found');
+  if (!compatible) throw new Error('Compatible Simplified Chinese font fallback layout not found');
   return directOutput || writeBundle(bundle);
 }
 
@@ -429,6 +538,7 @@ class CodepointSet {
       if (!(bits[idx] & mask)) { bits[idx] |= mask; this.size++; }
       c++;
     }
+    if (c > last) return;
     const byteStart = c >>> 3;
     const byteEnd = (last + 1) >>> 3;
     for (let b = byteStart; b < byteEnd; b++) {
@@ -477,12 +587,14 @@ function fontCoverage(bytes) {
   const len = buf.length;
   const fonts = [];
   const seenOffsets = new Set();
-  // Every valid TrueType font has a 'cmap' table record in slots 0..39 after its 00 01 00 00 header.
+  // Every valid TrueType/OpenType font has a 'cmap' table record in slots 0..39 after its 00 01 00 00 or OTTO header.
   for (let pos = buf.indexOf(TAG_CMAP_BUF, 12); pos >= 0; pos = buf.indexOf(TAG_CMAP_BUF, pos + 4)) {
     for (let slot = 0; slot < 40; slot++) {
       const o = pos - 12 - slot * 16;
       if (o < 0) break;
-      if (buf[o] !== 0 || buf[o + 1] !== 1 || buf[o + 2] !== 0 || buf[o + 3] !== 0) continue;
+      const isTtf = buf[o] === 0 && buf[o + 1] === 1 && buf[o + 2] === 0 && buf[o + 3] === 0;
+      const isOtf = buf[o] === 0x4f && buf[o + 1] === 0x54 && buf[o + 2] === 0x54 && buf[o + 3] === 0x4f;
+      if (!isTtf && !isOtf) continue;
       if (seenOffsets.has(o)) continue;
       const count = buf.readUInt16BE(o + 4);
       if (count < 5 || count > 40 || slot >= count || o + 12 + count * 16 > len) continue;
@@ -533,4 +645,4 @@ function fontCoverage(bytes) {
   return fonts;
 }
 
-module.exports = { lz4Block, readBundle, writeBundle, readSerialized, readTextAssets, replaceTextAssets, patchFontBundle, fontCoverage };
+module.exports = { lz4Block, readBundle, writeBundle, readSerialized, readTextAssets, replaceTextAssets, parseFontObject, patchFontBundle, fontCoverage };
