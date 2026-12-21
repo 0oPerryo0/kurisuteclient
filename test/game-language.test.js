@@ -4,7 +4,7 @@ const {
   LANGUAGES, bundleKind, patchesBundle, siblingBundleUrl, patchUrl, originalUrl, findGameConfigs, patchSceneBundle,
   readTable, writeTable, storyTextIds, traditionalConverter, pickCoverage, convertLanguageTable, patchTableBundle,
 } = require('../src/game-language');
-const { lz4Block, readBundle, readTextAssets, readSerialized, replaceTextAssets, patchFontBundle, fontCoverage } = require('../src/unity-bundle');
+const { lz4Block, readBundle, readTextAssets, readSerialized, replaceTextAssets, parseFontObject, patchFontBundle, fontCoverage } = require('../src/unity-bundle');
 
 const BASE = 'https://crystal-test1.oss-cn-beijing.aliyuncs.com/resouce-dev-aws/';
 
@@ -212,18 +212,29 @@ test('table bundle conversion touches only the Language table', () => {
   assert.throws(() => patchTableBundle(noLanguage, () => (text) => text), /not found/);
 });
 
-test('reads character coverage from embedded TrueType cmap tables', () => {
+function fakeSfnt(ranges, signature = '\x00\x01\x00\x00') {
   const tags = ['cmap', 'head', 'hhea', 'name', 'post'];
   const cmap = 12 + tags.length * 16;
-  const font = Buffer.alloc(cmap + 40);
-  font.writeUInt32BE(0x00010000, 0); font.writeUInt16BE(tags.length, 4);
+  const subtableLen = 16 + ranges.length * 12;
+  const font = Buffer.alloc(cmap + 12 + subtableLen);
+  Buffer.from(signature, 'latin1').copy(font, 0);
+  font.writeUInt16BE(tags.length, 4);
   tags.forEach((tag, index) => { font.write(tag, 12 + index * 16, 'latin1'); font.writeUInt32BE(cmap, 20 + index * 16); });
-  // One format 12 subtable covering 确 (U+786E) through U+7870.
   font.writeUInt16BE(1, cmap + 2); font.writeUInt16BE(3, cmap + 4); font.writeUInt16BE(10, cmap + 6); font.writeUInt32BE(12, cmap + 8);
-  font.writeUInt16BE(12, cmap + 12); font.writeUInt32BE(1, cmap + 24);
-  font.writeUInt32BE(0x786e, cmap + 28); font.writeUInt32BE(0x7870, cmap + 32);
-  const [coverage] = fontCoverage(Buffer.concat([Buffer.from('padding'), font]));
-  assert.deepEqual([...coverage], [0x786e, 0x786f, 0x7870]);
+  font.writeUInt16BE(12, cmap + 12); font.writeUInt32BE(ranges.length, cmap + 24);
+  ranges.forEach(([first, last], index) => {
+    font.writeUInt32BE(first, cmap + 28 + index * 12);
+    font.writeUInt32BE(last, cmap + 32 + index * 12);
+  });
+  return font;
+}
+
+test('reads character coverage from embedded TrueType and OpenType CFF cmap tables', () => {
+  const ttf = fakeSfnt([[0x786e, 0x7870]]);
+  const otf = fakeSfnt([[0x8ba4, 0x8ba5]], 'OTTO');
+  const [ttfCov, otfCov] = fontCoverage(Buffer.concat([Buffer.from('padding'), ttf, otf]));
+  assert.deepEqual([...ttfCov], [0x786e, 0x786f, 0x7870]);
+  assert.deepEqual([...otfCov], [0x8ba4, 0x8ba5]);
 });
 
 test('fills missing CN cells from JP in both Simplified and Traditional modes without converting Japanese text', () => {
@@ -269,7 +280,7 @@ test('fills missing CN cells from JP in both Simplified and Traditional modes wi
   assert.equal(readTable(zhAssets.get('Language')).rows[4][2], '确认');
 });
 
-test('redirects the scene and table bundles for any patched language and font only for Simplified Chinese', () => {
+test('redirects scene, table and font bundles for any patched language', () => {
   const scene = BASE + 'defaultpackage_assets_localresources_scene.bundle?t=639275514144400000';
   const tableUrl = BASE + 'defaultpackage_assets_localresources_table.bundle';
   assert.equal(bundleKind(scene), 'scene');
@@ -277,7 +288,7 @@ test('redirects the scene and table bundles for any patched language and font on
   assert.equal(patchesBundle('zh', scene), true);
   assert.equal(patchesBundle('zh', tableUrl), true);
   assert.equal(patchesBundle('tw', tableUrl), true);
-  assert.equal(patchesBundle('tw', BASE + 'defaultpackage_assets_localresources_font.bundle'), false);
+  assert.equal(patchesBundle('tw', BASE + 'defaultpackage_assets_localresources_font.bundle'), true);
   for (const other of [BASE + 'defaultpackage_assets_localresources_uiprefab.bundle',
     scene.replace('https:', 'http:'), scene.replace('crystal-test1', 'other'),
     'https://games.mofushippo.com/CryWebAws/Build/CryWebAws.data.unityweb']) assert.equal(patchesBundle('tw', other), false, other);
@@ -307,7 +318,7 @@ test('R18 CDN bundles are recognized by manifest hash, including the font beside
   assert.equal(patchesBundle('ja', url(hashes.scene), catalog), false);
   assert.equal(patchesBundle('tw', url(hashes.table), catalog), true);
   assert.equal(patchesBundle('zh', url(hashes.table), catalog), true);
-  assert.equal(patchesBundle('tw', url(hashes.font), catalog), false);
+  assert.equal(patchesBundle('tw', url(hashes.font), catalog), true);
   assert.equal(patchesBundle('zh', url(hashes.font), catalog), true);
   assert.equal(patchesBundle('ja', url(hashes.font), catalog), false);
   assert.equal(siblingBundleUrl(url(hashes.table) + '?t=1', 'font', catalog), url(hashes.font));
@@ -317,18 +328,41 @@ test('R18 CDN bundles are recognized by manifest hash, including the font beside
   assert.equal(originalUrl(patchUrl(url(hashes.scene))), null);
 });
 
-test('adds a local Chinese fallback reference while preserving the primary font and other objects', () => {
+test('selects the broadest bundled Chinese fallback by glyph coverage and patches only incomplete CJK fonts', () => {
   const number = (n) => { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b; };
-  const string = (s) => Buffer.concat([number(s.length), Buffer.from(s), Buffer.alloc((4 - s.length % 4) % 4)]);
+  const string = (s) => { const raw = Buffer.from(s, 'utf8'); return Buffer.concat([number(raw.length), raw, Buffer.alloc((4 - raw.length % 4) % 4)]); };
   const flags = Buffer.from([0, 0, 0, 0, 0, 1]);
-  const font = (name, family) => Buffer.concat([string(name), number(1), string(family), number(0), flags]);
-  const primary = font('IBMPlexSansJP-Bold', 'IBM Plex Sans JP');
-  const chinese = font('STHeiti-Medium-4', '.HeitiUI TC');
-  const other = font('Digits', 'Digits');
-  const bundle = unityFs([{ name: 'CAB-' + 'a'.repeat(32), bytes: serialized([primary, chinese, other], 128) }], 24);
-  const output = readBundle(patchFontBundle(bundle)).nodes[0].bytes;
+  const unityFont = (name, family, sfnt) => Buffer.concat([
+    string(name),
+    Buffer.alloc(52), // fixed Font metrics & PPtrs
+    number(0), number(0), number(0), // characterRects, kerningValues, pixelScale
+    number(sfnt.length), sfnt, Buffer.alloc((4 - sfnt.length % 4) % 4),
+    Buffer.alloc(12), // ascent, descent, defaultStyle
+    number(1), string(family), number(0), flags,
+  ]);
+  const jpTtf = unityFont('IBMPlexSansJP-Bold', 'IBM Plex Sans JP', fakeSfnt([[0x4e00, 0x4f00]]));
+  const jpOtf = unityFont('FOT-Skip Std B', 'FOT-Skip Std', fakeSfnt([[0x4e00, 0x4f00]], 'OTTO'));
+  const smallerSc = unityFont('YuanmoSC', 'Yuanmo SC', fakeSfnt([[0x4e00, 0x9b00]]));
+  const broaderSc = unityFont('Tiejili', 'Tiejili SC', fakeSfnt([[0x4e00, 0x9fff]]));
+  const digits = unityFont('Digits', 'Digits', fakeSfnt([[0x0030, 0x0039]]));
+  const bundle = unityFs([{ name: 'CAB-' + 'a'.repeat(32), bytes: serialized([jpTtf, jpOtf, smallerSc, broaderSc, digits], 128) }], 24);
+  const patched = patchFontBundle(bundle);
+  const output = readBundle(patched).nodes[0].bytes;
   const parsed = readSerialized(output);
-  const bodies = parsed.objects.map((o) => output.subarray(parsed.dataOffset + o.start, parsed.dataOffset + o.start + o.size));
-  assert.deepEqual(bodies, [Buffer.concat([string('IBMPlexSansJP-Bold'), number(2), string('IBM Plex Sans JP'),
-    string('.HeitiUI TC'), number(1), number(0), number(2), number(0), flags]), chinese, other]);
+  const fonts = parsed.objects.map((o) => parseFontObject(output.subarray(parsed.dataOffset + o.start, parsed.dataOffset + o.start + o.size)));
+  // Both SC fonts cover the probe, so the one with broader CJK coverage (Tiejili, pathId 4) is selected.
+  const expectedPathId = 4n;
+  const expectedFamily = 'Tiejili SC';
+  assert.deepEqual(fonts[0].fontNames, ['IBM Plex Sans JP', expectedFamily]);
+  assert.deepEqual(fonts[0].fallbacks, [{ fileId: 0, pathId: expectedPathId }]);
+  assert.deepEqual(fonts[1].fontNames, ['FOT-Skip Std', expectedFamily]);
+  assert.deepEqual(fonts[1].fallbacks, [{ fileId: 0, pathId: expectedPathId }]);
+  assert.deepEqual(fonts[2].fallbacks, []);
+  assert.deepEqual(fonts[3].fallbacks, []);
+  assert.deepEqual(fonts[4].fallbacks, []);
+  // Repatching is idempotent.
+  assert.deepEqual(readBundle(patchFontBundle(patched)).nodes[0].bytes, output);
+  // Fails closed when no bundled font covers Simplified Chinese.
+  const noScBundle = unityFs([{ name: 'CAB-' + 'b'.repeat(32), bytes: serialized([jpTtf, digits], 128) }], 24);
+  assert.throws(() => patchFontBundle(noScBundle), /fallback layout not found/);
 });

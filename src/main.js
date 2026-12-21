@@ -726,7 +726,7 @@ function createWindow() {
 
 let gameFonts = null;
 let gameFontsTimer = null;
-const PATCH_CACHE_VERSION = 2;
+const PATCH_CACHE_VERSION = 3;
 const patchedBundles = new Map();
 const patchedBundleWrites = new Set();
 let patchedBundleGeneration = 0;

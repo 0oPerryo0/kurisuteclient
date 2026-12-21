@@ -30,7 +30,7 @@ function bundleKind(url, catalog = null) {
 function patchesBundle(language, url, catalog = null) {
   const kind = bundleKind(url, catalog), choice = LANGUAGES[language];
   if (!choice || language === ORIGINAL_LANGUAGE) return false;
-  return kind === 'scene' || kind === 'table' || (kind === 'font' && language === 'zh');
+  return kind === 'scene' || kind === 'table' || kind === 'font';
 }
 
 // Another bundle from the same source, or null when a hashed source has no known file for it.
