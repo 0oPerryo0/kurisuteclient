@@ -2,8 +2,8 @@ name: Game Update Monitor
 
 on:
   schedule:
-    # Check every hour at :17 (fast no-op when DefaultPackage.version is unchanged).
-    - cron: '17 * * * *'
+    # Check every hour at :30 (fast no-op when DefaultPackage.version is unchanged).
+    - cron: '30 * * * *'
   workflow_dispatch:
     inputs:
       force_notify:
