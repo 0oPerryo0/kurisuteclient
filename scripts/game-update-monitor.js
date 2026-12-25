@@ -30,6 +30,10 @@ function isDiscordWebhookUrl(raw) {
   } catch { return false; }
 }
 
+function isDiscordUserId(raw) {
+  return typeof raw === 'string' && /^\d{17,20}$/.test(raw.trim());
+}
+
 function parseState(text) {
   if (typeof text !== 'string' || !text.trim()) return null;
   let candidate = text.trim();
@@ -262,9 +266,10 @@ function formatReportLines(report) {
   return lines.join('\n');
 }
 
-function buildDiscordPayload({ diff, current, previous, report, runUrl, isTest = false }) {
+function buildDiscordPayload({ diff, current, previous, report, runUrl, isTest = false, mentionUserId = '' }) {
   let color = 0x2ecc71;
   let title = `🆕 クリステの遺宝 Game Update: ${current.version}`;
+  const failed = Boolean(report && (!report.ok || report.hasMissingGlyphs));
   if (report && !report.ok) {
     color = 0xe74c3c;
     title = `🚨 クリステの遺宝 Game Update — Patch Failed (${current.version})`;
@@ -307,7 +312,7 @@ function buildDiscordPayload({ diff, current, previous, report, runUrl, isTest =
     fields.push({ name: 'Workflow Run', value: `[View GitHub Actions log](${runUrl})`, inline: false });
   }
 
-  return {
+  const payload = {
     embeds: [{
       title,
       color,
@@ -316,6 +321,12 @@ function buildDiscordPayload({ diff, current, previous, report, runUrl, isTest =
       footer: { text: 'kurisuteclient Game Update Monitor' },
     }],
   };
+  if (failed && isDiscordUserId(mentionUserId)) {
+    const userId = mentionUserId.trim();
+    payload.content = `<@${userId}>`;
+    payload.allowed_mentions = { users: [userId] };
+  }
+  return payload;
 }
 
 function formatStateIssueBody(state, report) {
@@ -417,6 +428,7 @@ async function main() {
   const previous = parseState(previousText);
   const forceNotify = process.env.FORCE_NOTIFY === 'true';
   const webhookUrl = process.env.DISCORD_WEBHOOK_URL || '';
+  const mentionUserId = process.env.DISCORD_MENTION_USER_ID || '';
   const runUrl = process.env.RUN_URL || '';
   const outDir = process.env.MONITOR_OUT_DIR || '';
   const githubOutput = process.env.GITHUB_OUTPUT || '';
@@ -424,7 +436,7 @@ async function main() {
   const liveVersion = await fetchVersion(fetch);
   if (previous && previous.version === liveVersion && !forceNotify) {
     console.log(`No game update: version unchanged (${liveVersion})`);
-    writeGitHubOutput(githubOutput, { updated: 'false', patch_ok: 'true', version: liveVersion });
+    writeGitHubOutput(githubOutput, { updated: 'false', patch_ok: 'true', notified_failure: 'false', version: liveVersion });
     return;
   }
 
@@ -448,12 +460,15 @@ async function main() {
     }
   }
 
-  const shouldNotify = diff.updated || forceNotify || !report.ok || report.hasMissingGlyphs;
+  const patchOk = report.ok && !report.hasMissingGlyphs;
+  const shouldNotify = diff.updated || forceNotify || !patchOk;
+  let notifiedFailure = false;
   if (shouldNotify && webhookUrl) {
     const payload = buildDiscordPayload({
-      diff, current, previous, report, runUrl, isTest: forceNotify && !diff.updated,
+      diff, current, previous, report, runUrl, isTest: forceNotify && !diff.updated, mentionUserId,
     });
     await sendDiscordWebhook(fetch, webhookUrl, payload);
+    notifiedFailure = !patchOk;
     console.log('Discord notification sent.');
   } else if (shouldNotify && !webhookUrl) {
     console.log('DISCORD_WEBHOOK_URL secret is not configured; skipped Discord notification.');
@@ -462,7 +477,8 @@ async function main() {
   writeGitHubOutput(githubOutput, {
     updated: diff.updated ? 'true' : 'false',
     is_initial: diff.isInitial ? 'true' : 'false',
-    patch_ok: report.ok && !report.hasMissingGlyphs ? 'true' : 'false',
+    patch_ok: patchOk ? 'true' : 'false',
+    notified_failure: notifiedFailure ? 'true' : 'false',
     version: current.version,
   });
 }
@@ -477,6 +493,7 @@ if (require.main === module) {
 module.exports = {
   TRACKED_BUNDLES,
   isDiscordWebhookUrl,
+  isDiscordUserId,
   isIgnorableGlyphCodepoint,
   parseState,
   diffSnapshots,
