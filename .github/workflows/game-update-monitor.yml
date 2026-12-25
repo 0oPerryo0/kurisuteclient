@@ -53,7 +53,7 @@ jobs:
         run: node scripts/game-update-monitor.js
 
       - name: Persist monitor state to tracking issue
-        if: steps.check.outputs.updated == 'true' || steps.check.outputs.patch_ok == 'false'
+        if: steps.check.outputs.updated == 'true' || steps.check.outputs.patch_ok == 'false' || (github.event_name == 'workflow_dispatch' && inputs.force_notify == true)
         env:
           GH_TOKEN: ${{ github.token }}
           ISSUE_NUMBER: ${{ steps.state.outputs.issue_number }}

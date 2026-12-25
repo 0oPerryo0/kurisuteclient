@@ -127,3 +127,13 @@ test('fetchVersion and sendDiscordWebhook handle valid and failing HTTP response
     (err) => /HTTP 400/.test(err.message) && !err.message.includes('secret_token'),
   );
 });
+
+test('ignores Unicode variation selectors and zero-width format characters without skipping real CJK glyphs', () => {
+  const { isIgnorableGlyphCodepoint } = require('../scripts/game-update-monitor');
+  for (const cp of [0xfe00, 0xfe0e, 0xfe0f, 0xe0100, 0xe01ef, 0xfeff, 0x200b, 0x200d, 0x2060]) {
+    assert.equal(isIgnorableGlyphCodepoint(cp), true, `U+${cp.toString(16).toUpperCase()} should be ignored`);
+  }
+  for (const ch of ['中', '文', '龍', '雪', 'の', 'ア', '！', '𠀀']) {
+    assert.equal(isIgnorableGlyphCodepoint(ch.codePointAt(0)), false, `${ch} must still be checked`);
+  }
+});

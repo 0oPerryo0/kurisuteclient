@@ -82,6 +82,15 @@ function extractLanguageTable(bundleBytes) {
   return null;
 }
 
+function isIgnorableGlyphCodepoint(cp) {
+  return (cp >= 0xfe00 && cp <= 0xfe0f) ||       // Variation Selectors (e.g. U+FE0F emoji selector)
+    (cp >= 0xe0100 && cp <= 0xe01ef) ||          // Variation Selectors Supplement (CJK IVS)
+    cp === 0xfeff ||                             // BOM / Zero-Width No-Break Space
+    (cp >= 0x200b && cp <= 0x200f) ||            // Zero-width spaces / joiners / directional marks
+    (cp >= 0x202a && cp <= 0x202e) ||            // Bidi embedding / override controls
+    (cp >= 0x2060 && cp <= 0x206f);              // Word joiner / invisible operators / bidi isolates
+}
+
 function verifyGlyphCoverage(patchedFontBytes, patchedZhTableBytes, patchedTwTableBytes) {
   const fontNode = readBundle(patchedFontBytes).nodes.find((n) => /^CAB-[0-9a-f]{32}$/i.test(n.name));
   if (!fontNode) return null;
@@ -124,7 +133,7 @@ function verifyGlyphCoverage(patchedFontBytes, patchedZhTableBytes, patchedTwTab
       if (onlyUi && storyIds.has(row[idCol])) continue;
       for (const ch of row[cnCol] || '') {
         const cp = ch.codePointAt(0);
-        if (cp >= 0x2e80) chars.add(cp);
+        if (cp >= 0x2e80 && !isIgnorableGlyphCodepoint(cp)) chars.add(cp);
       }
     }
     const missing = [];
@@ -468,6 +477,7 @@ if (require.main === module) {
 module.exports = {
   TRACKED_BUNDLES,
   isDiscordWebhookUrl,
+  isIgnorableGlyphCodepoint,
   parseState,
   diffSnapshots,
   verifyLiveBundles,
