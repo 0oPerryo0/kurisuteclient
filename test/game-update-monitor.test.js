@@ -137,3 +137,50 @@ test('ignores Unicode variation selectors and zero-width format characters witho
     assert.equal(isIgnorableGlyphCodepoint(ch.codePointAt(0)), false, `${ch} must still be checked`);
   }
 });
+
+test('pings configured Discord user ID only on patch failures or missing glyphs', () => {
+  const { isDiscordUserId } = require('../scripts/game-update-monitor');
+  const dummyUserId = '123456789012345678';
+  assert.equal(isDiscordUserId(dummyUserId), true);
+  assert.equal(isDiscordUserId('@everyone'), false);
+  assert.equal(isDiscordUserId('12345'), false);
+
+  const prev = { version: '2026-12-24-015859', bundleCount: 1205, bundles: { scene: 'aaaa1111', table: 'bbbb2222', font: 'cccc3333' } };
+  const curr = { version: '2026-12-25-161201', bundleCount: 1205, bundles: { scene: 'aaaa1111', table: 'bbbb9999', font: 'cccc3333' } };
+  const diff = diffSnapshots(prev, curr);
+  const baseReport = {
+    ok: true, hasMissingGlyphs: false,
+    scene: { ok: true, patchedZh: 1 },
+    font: { ok: true, fontCount: 8, patchedFonts: ['IBMPlexSansJP-Bold'], fallbacksUsed: ['Tiejili SC'] },
+    tableZh: { ok: true, fallback: 400 },
+    tableTw: { ok: true, converted: 1000, fallback: 400 },
+    glyphs: { missingCn: 0, missingTw: 0, missingCnSample: '', missingTwSample: '' },
+  };
+
+  const healthy = buildDiscordPayload({ diff, current: curr, previous: prev, report: baseReport, mentionUserId: dummyUserId });
+  assert.equal(healthy.content, undefined, 'healthy updates must not ping');
+  assert.equal(healthy.allowed_mentions, undefined);
+
+  const missingGlyphs = buildDiscordPayload({
+    diff, current: curr, previous: prev,
+    report: { ...baseReport, hasMissingGlyphs: true, glyphs: { missingCn: 1, missingTw: 0, missingCnSample: '龍', missingTwSample: '' } },
+    mentionUserId: dummyUserId,
+  });
+  assert.equal(missingGlyphs.content, `<@${dummyUserId}>`);
+  assert.deepEqual(missingGlyphs.allowed_mentions, { users: [dummyUserId] });
+
+  const broken = buildDiscordPayload({
+    diff, current: curr, previous: prev,
+    report: { ...baseReport, ok: false, font: { ok: false, error: 'boom' } },
+    mentionUserId: dummyUserId,
+  });
+  assert.equal(broken.content, `<@${dummyUserId}>`);
+  assert.deepEqual(broken.allowed_mentions, { users: [dummyUserId] });
+
+  const invalidId = buildDiscordPayload({
+    diff, current: curr, previous: prev,
+    report: { ...baseReport, ok: false, font: { ok: false, error: 'boom' } },
+    mentionUserId: '@everyone',
+  });
+  assert.equal(invalidId.content, undefined);
+});

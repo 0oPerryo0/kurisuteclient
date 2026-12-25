@@ -49,6 +49,7 @@ jobs:
           MONITOR_OUT_DIR: /tmp/game-monitor/out
           FORCE_NOTIFY: ${{ github.event_name == 'workflow_dispatch' && inputs.force_notify == true && 'true' || 'false' }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          DISCORD_MENTION_USER_ID: ${{ secrets.DISCORD_MENTION_USER_ID }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: node scripts/game-update-monitor.js
 
@@ -80,3 +81,38 @@ jobs:
         run: |
           echo "::error::Game update ${{ steps.check.outputs.version }} broke a client patch or introduced missing glyphs. See Discord alert and [Monitor] issue."
           exit 1
+
+      - name: Notify Discord on unexpected job failure
+        if: failure() && steps.check.outputs.notified_failure != 'true'
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          DISCORD_MENTION_USER_ID: ${{ secrets.DISCORD_MENTION_USER_ID }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -z "$DISCORD_WEBHOOK_URL" ]; then exit 0; fi
+          ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          uid="$(printf '%s' "$DISCORD_MENTION_USER_ID" | tr -d '[:space:]')"
+          if [[ "$uid" =~ ^[0-9]{17,20}$ ]]; then
+            payload="$(jq -n --arg uid "$uid" --arg url "$RUN_URL" --arg ts "$ts" '{
+              content: ("<@" + $uid + ">"),
+              allowed_mentions: { users: [$uid] },
+              embeds: [{
+                title: "🚨 クリステの遺宝 Game Update Monitor — Job Failed",
+                color: 15158332,
+                fields: [{ name: "Workflow Run", value: ("[View GitHub Actions log](" + $url + ")"), inline: false }],
+                timestamp: $ts,
+                footer: { text: "kurisuteclient Game Update Monitor" }
+              }]
+            }')"
+          else
+            payload="$(jq -n --arg url "$RUN_URL" --arg ts "$ts" '{
+              embeds: [{
+                title: "🚨 クリステの遺宝 Game Update Monitor — Job Failed",
+                color: 15158332,
+                fields: [{ name: "Workflow Run", value: ("[View GitHub Actions log](" + $url + ")"), inline: false }],
+                timestamp: $ts,
+                footer: { text: "kurisuteclient Game Update Monitor" }
+              }]
+            }')"
+          fi
+          curl -fsS -X POST -H "Content-Type: application/json" -d "$payload" "$DISCORD_WEBHOOK_URL"

@@ -191,7 +191,11 @@ test('gameClockScript updates an already-installed clock speed in a single execu
 
 test('serveBundle caches patched bundles in memory and on disk and invalidates on etag change or clearGameCache', async (t) => {
   const userDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'criste-patch-cache-'));
-  t.after(() => fs.promises.rm(userDir, { recursive: true, force: true }));
+  let clearAll;
+  t.after(async () => {
+    await clearAll?.();
+    await fs.promises.rm(userDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
   const mainPath = path.join(__dirname, '..', 'src', 'main.js');
   const localRequire = createRequire(mainPath);
 
@@ -244,19 +248,21 @@ test('serveBundle caches patched bundles in memory and on disk and invalidates o
       serve: serveBundle,
       clearMem: () => patchedBundles.clear(),
       clearAll: clearPatchedBundles,
+      flushWrites: () => Promise.all([...patchedBundleWrites]),
       memSize: () => patchedBundles.size,
     };
   `, context, { filename: mainPath });
 
   const h = context.harness;
+  clearAll = h.clearAll;
   h.setup(mockAssetCache);
 
   // 1st request: cache miss -> reads original, patches, caches in memory & disk
   const r1 = Buffer.from(await (await h.serve(new Request(patchUrl(url)))).arrayBuffer());
   assert.equal(bodyReads, 1);
   assert.equal(readBundle(r1).nodes[0].bytes.readUInt32LE(24), 0, 'patched to zh (0)');
-  // Wait briefly for async disk write
-  await new Promise((resolve) => setTimeout(resolve, 100));
+  // Wait for async disk write to settle deterministically
+  await h.flushWrites();
 
   // 2nd request after disk write finishes: streamed from disk with 0 RAM retention!
   assert.equal(h.memSize(), 0, 'in-memory copy evicted once persisted to disk');
@@ -288,7 +294,11 @@ test('serveBundle caches patched bundles in memory and on disk and invalidates o
 
 test('R18 tw table cache hit skips font.bundle I/O, evicts opencc-js after cold patch, and syncLanguageInterceptor unhooks ja', async (t) => {
   const userDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'criste-tw-mem-'));
-  t.after(() => fs.promises.rm(userDir, { recursive: true, force: true }));
+  let clearAll;
+  t.after(async () => {
+    await clearAll?.();
+    await fs.promises.rm(userDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
   const mainPath = path.join(__dirname, '..', 'src', 'main.js');
   const localRequire = createRequire(mainPath);
 
@@ -378,12 +388,15 @@ test('R18 tw table cache hit skips font.bundle I/O, evicts opencc-js after cold 
         ]));
       },
       serve: serveBundle,
+      clearAll: clearPatchedBundles,
+      flushWrites: () => Promise.all([...patchedBundleWrites]),
       setLang(lang) { settings.gameLanguage = lang; syncLanguageInterceptor(); },
       clearFonts() { gameFonts = null; },
     };
   `, context, { filename: mainPath });
 
   const h = context.harness;
+  clearAll = h.clearAll;
   h.setup(mockCache, mockSession);
 
   // Cold tw request loads font.bundle and opencc-js, then evicts opencc-js from require.cache
@@ -391,7 +404,7 @@ test('R18 tw table cache hit skips font.bundle I/O, evicts opencc-js after cold 
   assert.equal(fontFetches, 1);
   assert.equal(localRequire.resolve('opencc-js') in localRequire.cache, false, 'opencc-js evicted from require.cache after patch');
 
-  await new Promise((resolve) => setTimeout(resolve, 100));
+  await h.flushWrites();
   h.clearFonts();
 
   // Warm tw request: R18 hash fontKey hits disk cache with ZERO font.bundle fetches!
@@ -408,7 +421,11 @@ test('R18 tw table cache hit skips font.bundle I/O, evicts opencc-js after cold 
 test('serveBundle patches table.bundle with JP fallback in zh mode without fetching font.bundle', async (t) => {
   const { readTextAssets } = require('../src/unity-bundle');
   const userDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'criste-zh-table-'));
-  t.after(() => fs.promises.rm(userDir, { recursive: true, force: true }));
+  let clearAll;
+  t.after(async () => {
+    await clearAll?.();
+    await fs.promises.rm(userDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
   const mainPath = path.join(__dirname, '..', 'src', 'main.js');
   const localRequire = createRequire(mainPath);
 
@@ -481,9 +498,14 @@ test('serveBundle patches table.bundle with JP fallback in zh mode without fetch
     },
   });
   vm.runInContext(fs.readFileSync(mainPath, 'utf8') + `
-    globalThis.harness = { setup(cache) { settings = { ...defaults, gameLanguage: 'zh' }; assetCache = cache; }, serve: serveBundle };
+    globalThis.harness = {
+      setup(cache) { settings = { ...defaults, gameLanguage: 'zh' }; assetCache = cache; },
+      serve: serveBundle,
+      clearAll: clearPatchedBundles,
+    };
   `, context, { filename: mainPath });
 
+  clearAll = context.harness.clearAll;
   context.harness.setup(mockAssetCache);
   const out = Buffer.from(await (await context.harness.serve(new Request(patchUrl(tableUrl)))).arrayBuffer());
   assert.deepEqual(requestedUrls, [tableUrl], 'zh table patch never fetches font.bundle');
